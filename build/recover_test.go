@@ -141,8 +141,9 @@ func TestRecoveryArchivesRawFilteredBinaryModeSymlinkAndDeletedPathsWithoutIndex
 	}
 	out := r.out.String()
 	contains(t, "stdout", out, "Preserved "+output+"/manifest.json SHA-256 ")
-	contains(t, "stdout", out, "kogen intent refine fixture ")
-	contains(t, "stdout", out, shellQuote(filepath.Join(output, "correction.md")))
+	hash, _ := e.jsonFile(project.ApprovalPath(e.root, testSlug))["sha256"].(string)
+	contains(t, "stdout", out, "kogen intent shape fixture "+shellQuote(filepath.Join(output, "correction.md"))+" --revise "+hash+" --project "+shellQuote(e.root)+"\n")
+	lacks(t, "stdout", out, "kogen intent refine")
 	contains(t, "stdout", out, "Review the corrected package and freshly approve its new exact hash:\n")
 	contains(t, "stdout", out, "kogen intent approve fixture --project "+shellQuote(e.root)+"\n")
 	contains(t, "stdout", out, "kogen intent approve fixture <new-full-sha256> --project "+shellQuote(e.root)+"\n")

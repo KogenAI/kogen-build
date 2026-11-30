@@ -1,0 +1,117 @@
+package build
+
+import (
+	"encoding/json"
+	"os"
+	"path/filepath"
+	"regexp"
+	"strings"
+	"testing"
+
+	"github.com/KogenAI/kogen-coordinator/project"
+)
+
+// Fixture of the recover-advises-shape-revision acceptance: a real blocked Build over a
+// scripted provider in an isolated repository, the native Recover, and its stdout. RASR_CASE
+// selects the case.
+func TestRASR(t *testing.T) {
+	e, id := blocked(t, "printf 'candidate raw\n' > filtered; printf '\\000\\377' > binary; chmod +x filtered; rm locked/value; mkdir -p ignored; printf warm > ignored/cache")
+	output := filepath.Join(physical(t, t.TempDir()), "raw archive")
+	index, _ := os.ReadFile(filepath.Join(e.root, ".git/index"))
+	r := e.recover(id, output)
+	if r.exit != 0 || r.err != nil {
+		t.Fatalf("recover exit %d\n%s", r.exit, r.shown())
+	}
+	out := r.out.String()
+	hash, _ := e.jsonFile(project.ApprovalPath(e.root, testSlug))["sha256"].(string)
+	if !regexp.MustCompile(`^[0-9a-f]{64}$`).MatchString(hash) {
+		t.Fatalf("approved contract hash %q is not a full SHA-256", hash)
+	}
+	q, corr := shellQuote(e.root), shellQuote(filepath.Join(output, "correction.md"))
+	shape := "kogen intent shape " + testSlug + " " + corr + " --revise " + hash + " --project " + q
+	lines := strings.Split(strings.TrimRight(out, "\n"), "\n")
+	has := func(want string) bool {
+		for _, l := range lines {
+			if l == want {
+				return true
+			}
+		}
+		return false
+	}
+	switch os.Getenv("RASR_CASE") {
+	case "line":
+		if !has(shape) {
+			t.Fatalf("stdout has no line equal to\n%s\nstdout:\n%s", shape, out)
+		}
+	case "norefine":
+		if strings.Contains(out, "kogen intent refine") {
+			t.Fatalf("stdout still advises the standalone refine command:\n%s", out)
+		}
+	case "guidance":
+		start := -1
+		for i, l := range lines {
+			if strings.HasPrefix(l, "Preserved "+output+"/manifest.json SHA-256 ") {
+				start = i
+			}
+		}
+		if start < 0 {
+			t.Fatalf("stdout has no Preserved line:\n%s", out)
+		}
+		want := []string{
+			shape,
+			"Review the corrected package and freshly approve its new exact hash:",
+			"kogen intent approve " + testSlug + " --project " + q,
+			"kogen intent approve " + testSlug + " <new-full-sha256> --project " + q,
+			"Then start a FRESH Build:",
+			"kogen intent build " + testSlug + " --context " + shellQuote(filepath.Join(output, "context.md")) + " --project " + q,
+		}
+		if got := lines[start+1:]; strings.Join(got, "\n") != strings.Join(want, "\n") {
+			t.Fatalf("guidance after the Preserved line:\n%s\nwant:\n%s", strings.Join(got, "\n"), strings.Join(want, "\n"))
+		}
+	case "custody":
+		if !has(shape) {
+			t.Fatalf("stdout has no line equal to\n%s\nstdout:\n%s", shape, out)
+		}
+		var manifest struct {
+			Build     string
+			Slug      string
+			Artifacts []struct{ Path string }
+		}
+		data, err := os.ReadFile(filepath.Join(output, "manifest.json"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := json.Unmarshal(data, &manifest); err != nil {
+			t.Fatal(err)
+		}
+		eq(t, "manifest build", manifest.Build, id)
+		eq(t, "manifest slug", manifest.Slug, testSlug)
+		if len(manifest.Artifacts) == 0 {
+			t.Fatal("manifest lists no artifacts")
+		}
+		handoff, err := os.ReadFile(filepath.Join(output, "correction.md"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		context, err := os.ReadFile(filepath.Join(output, "context.md"))
+		if err != nil || string(context) != string(handoff) {
+			t.Fatalf("context.md is not the handoff: %v", err)
+		}
+		eq(t, "receipt", e.jsonFile(filepath.Join(e.root, ".kogen/local/recoveries", id+".json"))["state"], any("cleaned"))
+		eq(t, "filtered restored", e.read("filtered"), "BEFORE\n")
+		eq(t, "deleted restored", e.read("locked/value"), "before\n")
+		if _, err := os.Stat(filepath.Join(e.root, "binary")); !os.IsNotExist(err) {
+			t.Fatal("binary stayed")
+		}
+		eq(t, "ignored output", e.read("ignored/cache"), "warm")
+		after, _ := os.ReadFile(filepath.Join(e.root, ".git/index"))
+		eq(t, "index", string(after), string(index))
+		again := e.recover(id, filepath.Join(physical(t, t.TempDir()), "second"))
+		eq(t, "second exit", again.exit, 1)
+		if strings.Contains(again.out.String(), "kogen intent shape") {
+			t.Fatalf("a refused recovery advised a shape revision:\n%s", again.out.String())
+		}
+	default:
+		t.Fatalf("unknown RASR_CASE %q", os.Getenv("RASR_CASE"))
+	}
+}

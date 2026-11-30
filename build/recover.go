@@ -494,7 +494,7 @@ func (r *recovery) run() error {
 	}
 
 	q := shellQuote(root)
-	r.s.Puts("kogen intent refine " + b.Slug + " " + contract + " " + shellQuote(filepath.Join(output, "correction.md")) + " --project " + q)
+	r.s.Puts("kogen intent shape " + b.Slug + " " + shellQuote(filepath.Join(output, "correction.md")) + " --revise " + contract + " --project " + q)
 	r.s.Puts("Review the corrected package and freshly approve its new exact hash:")
 	r.s.Puts("kogen intent approve " + b.Slug + " --project " + q)
 	r.s.Puts("kogen intent approve " + b.Slug + " <new-full-sha256> --project " + q)
