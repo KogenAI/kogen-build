@@ -1,0 +1,122 @@
+package build
+
+import (
+	"encoding/json"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+)
+
+// reuseMarker records that the named fixture test ran to its end.
+func reuseMarker(t *testing.T) {
+	t.Helper()
+	dir := os.Getenv("REUSE_TESTS_RESULT_DIR")
+	if dir == "" {
+		return
+	}
+	if err := os.WriteFile(filepath.Join(dir, t.Name()), []byte("done\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// reuseLiterals are the pinned phrases of the guidance, in the order the brief states them.
+var reuseLiterals = []string{
+	"Find the existing test nearest the affected behavior first",
+	"add a test only for a distinct, uncovered contract or regression",
+	"delete the obsolete branches, helpers and tests that only served that behavior",
+	"keep still-supported paths, negative tests, consumer contracts",
+	"Do not add a compatibility branch or a second implementation just to keep a stale assertion green",
+	"run the smallest relevant check and preserve its exit status",
+	"Do not repeat an unchanged full suite by default",
+}
+
+// reuseGuidance returns the part of the text from the first pinned phrase to the end of the last
+// one, after checking that every pinned phrase is present once and in order.
+func reuseGuidance(t *testing.T, who, text string) string {
+	t.Helper()
+	from, at := -1, 0
+	for i, lit := range reuseLiterals {
+		if n := strings.Count(text, lit); n != 1 {
+			t.Fatalf("%s states %q %d times, want once", who, lit, n)
+		}
+		idx := strings.Index(text, lit)
+		if idx < at {
+			t.Fatalf("%s states %q out of order", who, lit)
+		}
+		if i == 0 {
+			from = idx
+		}
+		at = idx + len(lit)
+	}
+	return text[from:at]
+}
+
+// reuseBrief is the decoded string of a provider request that holds the guidance: the request
+// body is JSON, so newlines and quotes are decoded before the text is compared.
+func reuseBrief(t *testing.T, body []byte) string {
+	t.Helper()
+	var doc any
+	if err := json.Unmarshal(body, &doc); err != nil {
+		t.Fatal(err)
+	}
+	var found []string
+	var walk func(v any)
+	walk = func(v any) {
+		switch x := v.(type) {
+		case string:
+			if strings.Contains(x, reuseLiterals[0]) {
+				found = append(found, x)
+			}
+		case []any:
+			for _, e := range x {
+				walk(e)
+			}
+		case map[string]any:
+			for _, e := range x {
+				walk(e)
+			}
+		}
+	}
+	walk(doc)
+	if len(found) != 1 {
+		t.Fatalf("%d decoded strings of the request hold %q, want 1", len(found), reuseLiterals[0])
+	}
+	return found[0]
+}
+
+func TestAcceptanceReuseNativeBriefStatesTheGuidance(t *testing.T) {
+	e := newEnv(t)
+	e.prov.then(landScript(e.prov)...)
+	a := e.build()
+	if a.exit != 0 || a.err != nil {
+		t.Fatalf("exit %d err %v\n%s\n%s", a.exit, a.err, a.out, a.errs)
+	}
+	raw := e.prov.rawRequests()
+	if len(raw) == 0 {
+		t.Fatal("the provider received no request")
+	}
+	reuseGuidance(t, "the first native builder request", reuseBrief(t, raw[0]))
+	reuseMarker(t)
+}
+
+func TestAcceptanceReuseExternalPromptStatesTheSameGuidance(t *testing.T) {
+	native := newEnv(t)
+	native.prov.then(landScript(native.prov)...)
+	if a := native.build(); a.exit != 0 || a.err != nil {
+		t.Fatalf("native: exit %d err %v\n%s\n%s", a.exit, a.err, a.out, a.errs)
+	}
+	nativeText := reuseGuidance(t, "the first native builder request", reuseBrief(t, native.prov.rawRequests()[0]))
+
+	e := newEnv(t)
+	e.useRoles(true, false)
+	provide, fx := withClaudeProcess(t, e)
+	if a := e.build(provide); a.exit != 0 || a.err != nil {
+		t.Fatalf("external: exit %d err %v\n%s", a.exit, a.err, a.shown())
+	}
+	externalText := reuseGuidance(t, "the first external builder prompt", fx.Prompt(t, 1))
+	if externalText != nativeText {
+		t.Fatalf("the external guidance differs from the native guidance:\nexternal: %q\nnative: %q", externalText, nativeText)
+	}
+	reuseMarker(t)
+}

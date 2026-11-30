@@ -30,8 +30,8 @@ func (b *Attempt) openingMessage() ([]any, error) {
 
 // brief is the task of the builder (LOOP-2), whichever executor does the work: the Intent,
 // its acceptance feature and model, the project's README and testing rules, the configured
-// commands, the protected paths (the stable authority) and the file list (the dynamic
-// evidence behind it).
+// commands, how to change existing code and tests, the protected paths (the stable authority)
+// and the file list (the dynamic evidence behind it).
 func (b *Attempt) brief() (executor.Brief, error) {
 	modelText := ""
 	if t, err := readFile(b.Root, project.ModelPath(b.Slug)); err == nil {
@@ -72,6 +72,8 @@ func (b *Attempt) brief() (executor.Brief, error) {
 		"fix (run once after each of your rounds): " + inspectStrings(b.Config.Fix) + "\n" +
 		"checks: " + strings.Join(checks, "; ") + "\n" +
 		"acceptance: " + acceptanceRun + " (runs " + featurePath + ")\n\n" +
+		"# Changing existing code and tests\n\n" +
+		reuseExistingTestsNotice + "\n\n" +
 		"# Protected paths\n\n" +
 		protectedIntro + "\n" + strings.Join(baseline, "\n") + "\n\n" +
 		manifestNotice + "\n\n" +

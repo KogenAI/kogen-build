@@ -249,7 +249,7 @@ func TestExternalTaskAndRunRecords(t *testing.T) {
 		t.Fatalf("brief %q / %q", task.Brief.Stable, task.Brief.Dynamic)
 	}
 	// Kogen's native builder prompt is not given to an external executor (E8).
-	lacks(t, "brief", task.Brief.Stable, "finish")
+	lacks(t, "brief", task.Brief.Stable, BuilderInstructions())
 
 	events := e.events(id)
 	if len(eventsNamed(events, "executor_started")) != 1 || len(eventsNamed(events, "executor_fake_round")) != 1 {
