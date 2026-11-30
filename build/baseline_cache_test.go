@@ -227,12 +227,13 @@ func TestBaselinePerBaseIdentity(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	childPath := filepath.Join(t.TempDir(), "identity-test")
-	runChild := func(bytes []byte) string {
+	dir := t.TempDir()
+	childPath := filepath.Join(dir, "identity-test")
+	if err := os.WriteFile(childPath, binary, 0755); err != nil {
+		t.Fatal(err)
+	}
+	runChild := func() string {
 		t.Helper()
-		if err := os.WriteFile(childPath, bytes, 0755); err != nil {
-			t.Fatal(err)
-		}
 		cmd := exec.Command(childPath, "-test.run=^TestBaselinePerBaseIdentity$", "-test.v")
 		cmd.Env = append(os.Environ(), "BASELINE_ID_CHILD="+root)
 		out, err := cmd.CombinedOutput()
@@ -247,8 +248,18 @@ func TestBaselinePerBaseIdentity(t *testing.T) {
 		t.Fatalf("missing child identity: %s", out)
 		return ""
 	}
-	one := runChild(binary)
-	two := runChild(append(append([]byte(nil), binary...), 0))
+	one := runChild()
+	// Run two valid test binaries at the same path. Appending bytes to a signed
+	// executable makes macOS's launch check reject the second fixture before it runs.
+	replacement := filepath.Join(dir, "relinked-test")
+	link := exec.Command("go", "test", "-c", "-ldflags=-buildid=kogen-baseline-identity-relinked", "-o", replacement)
+	if out, err := link.CombinedOutput(); err != nil {
+		t.Fatalf("relink identity fixture: %v: %s", err, out)
+	}
+	if err := os.Rename(replacement, childPath); err != nil {
+		t.Fatal(err)
+	}
+	two := runChild()
 	if one == two {
 		t.Fatal("executable bytes ignored")
 	}
