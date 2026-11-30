@@ -1,0 +1,75 @@
+package build
+
+import (
+	"encoding/json"
+	"os"
+	"strings"
+	"testing"
+
+	"github.com/KogenAI/kogen-coordinator/project"
+)
+
+// TestProtectLocalLineupFixture runs one Build scenario with a valid per-machine lineup and
+// writes what it observed as JSON to PROTECT_LOCAL_LINEUP_OUTPUT.
+func TestProtectLocalLineupFixture(t *testing.T) {
+	var in struct{ Mode string }
+	if err := json.Unmarshal([]byte(os.Getenv("PROTECT_LOCAL_LINEUP_INPUT")), &in); err != nil {
+		t.Fatal(err)
+	}
+	e := newEnv(t)
+	f := e.prov
+	local := project.LocalModelsPath
+	valid := project.ModelsTemplate()
+	e.write(local, valid)
+	if in.Mode == "team-edit-in-build" {
+		e.trackLineup()
+	}
+	start := e.head()
+	var a *attempt
+	switch in.Mode {
+	case "unchanged":
+		f.then(landScript(f)...)
+		a = e.build()
+	case "local-edit-in-build":
+		f.then(f.calls("write_file", map[string]any{"path": local, "content": valid + "# edited by the Build\n"}, "finish", map[string]any{"summary": "done"}))
+		a = e.build()
+	case "team-edit-in-build":
+		f.then(f.calls("shell", map[string]any{"command": "printf '# edited by the Build\\n' >> " + project.ModelsPath}, "finish", map[string]any{"summary": "done"}))
+		a = e.build()
+	case "local-edit-then-resume":
+		opened := make(chan struct{})
+		f.then(f.calls("write_file", map[string]any{"path": "app.txt", "content": "candidate\n"}))
+		f.then(hang(opened))
+		var done <-chan struct{}
+		a, done = e.start()
+		select {
+		case <-opened:
+		case <-done:
+			t.Fatalf("the Build ended before the checkpoint: exit %d err %v\n%s", a.exit, a.err, a.shown())
+		}
+		a.s.Interrupt("SIGINT")
+		<-done
+		id := e.onlyRun()
+		e.write(local, e.read(local)+"# edited after the checkpoint\n")
+		f.replace(f.calls("finish", map[string]any{"summary": "done"}))
+		a = e.resume(id)
+	default:
+		t.Fatalf("unknown mode %q", in.Mode)
+	}
+	out := map[string]any{
+		"mode":     in.Mode,
+		"exit":     a.exit,
+		"shown":    a.shown(),
+		"commits":  strings.TrimSpace(e.gitOut("rev-list", "--count", start+"..HEAD")),
+		"app":      e.read("app.txt"),
+		"verified": strings.Contains(a.shown(), "checks: acceptance"),
+	}
+	if in.Mode == "team-edit-in-build" {
+		out["team"] = e.read(project.ModelsPath)
+		out["teamHead"] = e.gitOut("show", "HEAD:"+project.ModelsPath)
+	}
+	b, _ := json.Marshal(out)
+	if err := os.WriteFile(os.Getenv("PROTECT_LOCAL_LINEUP_OUTPUT"), b, 0o644); err != nil {
+		t.Fatal(err)
+	}
+}

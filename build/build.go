@@ -348,6 +348,10 @@ func checked(ctx context.Context, s *sys.Session, in Input, repo *git.Repo, cfg 
 	for _, p := range baseline {
 		digests[p] = fileDigest(root, p)
 	}
+	// The per-machine lineup is protected throughout the Build without joining the
+	// coordinator's baseline (which never lists it): its digest is recorded here, and
+	// baselineDiff reports any change, creation or removal of it.
+	digests[project.LocalModelsPath] = fileDigest(root, project.LocalModelsPath)
 	startTree, err := snapshotTree(repo, start, excluded)
 	if err != nil {
 		return err
@@ -509,7 +513,10 @@ func baselineChangedError(changed []string) error {
 }
 
 // baselineDiff is every path that differs from the approved baseline (changed files first, then
-// added ones), with the changed and the added paths on their own.
+// added ones), with the changed and the added paths on their own. The per-machine lineup
+// `.kogen/local/models.yaml` is guarded by its recorded digest alone: it never joins the
+// coordinator's baseline, and a checkpoint without its digest (written before this guard) is
+// not guarded by it.
 func (b *Attempt) baselineDiff() (all, changed, added []string, err error) {
 	now, err := project.Baseline(b.Root, b.Slug, b.Config)
 	if err != nil {
@@ -517,6 +524,11 @@ func (b *Attempt) baselineDiff() (all, changed, added []string, err error) {
 	}
 	for _, p := range b.Baseline {
 		if fileDigest(b.Root, p) != b.BaselineDigests[p] {
+			changed = append(changed, p)
+		}
+	}
+	if p := project.LocalModelsPath; !slices.Contains(b.Baseline, p) {
+		if digest, ok := b.BaselineDigests[p]; ok && fileDigest(b.Root, p) != digest {
 			changed = append(changed, p)
 		}
 	}
