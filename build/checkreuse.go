@@ -303,6 +303,9 @@ func (b *Attempt) account(d reuseDecision, pass verify.Pass) verify.Pass {
 // verifyReusing runs verify over the checks the ledger cannot answer, targeted first, and
 // accounts for the whole configured suite.
 func (b *Attempt) verifyReusing(ctx context.Context, in verify.Input) (verify.Pass, error) {
+	if b.freshCorrection {
+		b.CheckResults = nil
+	}
 	d, err := b.decideReuse()
 	if err != nil {
 		return verify.Pass{}, err

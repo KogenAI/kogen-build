@@ -1,0 +1,337 @@
+package build
+
+import (
+	"context"
+	"os"
+	"path/filepath"
+	"reflect"
+	"strings"
+	"testing"
+
+	"github.com/KogenAI/kogen-coordinator/project"
+)
+
+// Fixture of the resume-with-authorized-corrected-candidate acceptance: scripted providers,
+// isolated repositories, no paid provider. RWACC_CASE selects the case.
+
+const rwaccApprove = "approve"
+
+func rwaccLines(dir, name string) int {
+	b, err := os.ReadFile(filepath.Join(dir, name))
+	if err != nil {
+		return 0
+	}
+	return strings.Count(string(b), "\n")
+}
+
+// rwaccStopped runs a Build that stops as no_progress over a red candidate. The configured setup
+// and check append to logs; the check fails while app.txt has a line equal to word.
+func rwaccStopped(t *testing.T, word string) (*env, string, string) {
+	t.Helper()
+	logs := physical(t, t.TempDir())
+	e := newEnv(t, func(c *project.Config) {
+		c.Setup = []string{"echo setup >> " + shellQuote(filepath.Join(logs, "setup.log"))}
+		c.Checks = []project.Check{{Name: "guard", Run: "echo check >> " + shellQuote(filepath.Join(logs, "check.log")) + "; ! grep -qx " + word + " app.txt"}}
+	})
+	f := e.prov
+	f.then(f.calls("write_file", map[string]any{"path": "app.txt", "content": "red\n"}, "finish", map[string]any{"summary": "first"}), says("No change."), says("Still no change."))
+	a := e.build()
+	eq(t, "stop exit", a.exit, 1)
+	id := e.onlyRun()
+	eq(t, "stop outcome", e.result(id)["outcome"], any("no_progress"))
+	e.credentials()
+	return e, id, logs
+}
+
+func rwaccInput(e *env, id string) ResumeInput {
+	in := ResumeInput{Deps: e.deps(), Project: e.root, ID: id}
+	in.Reviewer = nil
+	return in
+}
+
+func rwaccSnapshot(e *env, id string) map[string]any {
+	return map[string]any{
+		"state":  e.state(),
+		"files":  e.runFiles(id),
+		"runs":   e.runIDs(),
+		"calls":  e.prov.count(),
+		"status": e.gitOut("status", "--porcelain", "--untracked-files=all"),
+	}
+}
+
+// rwaccRefused prepares the correction (before or after apply), executes it and requires a
+// refusal with no change to the checkout, the saved run, the runs or the provider.
+func rwaccRefused(t *testing.T, name string, e *env, id string, before bool, apply func()) {
+	t.Helper()
+	in := rwaccInput(e, id)
+	s, _, _ := e.session()
+	var plan CorrectionPlan
+	var err error
+	if before {
+		apply()
+		plan, err = in.PrepareCorrection(context.Background(), s)
+		if err == nil || plan.HeldReason == "" {
+			t.Fatalf("%s (before preparation): preparation was not held: %v %+v", name, err, plan)
+		}
+	} else {
+		plan, err = in.PrepareCorrection(context.Background(), s)
+		if err != nil {
+			t.Fatalf("%s: preparation: %v", name, err)
+		}
+		apply()
+	}
+	snap := rwaccSnapshot(e, id)
+	code, err := in.ExecuteCorrection(context.Background(), s, plan)
+	if code == 0 || err == nil {
+		t.Fatalf("%s (before=%v): continuation was not refused: %d %v", name, before, code, err)
+	}
+	if after := rwaccSnapshot(e, id); !reflect.DeepEqual(snap, after) {
+		t.Fatalf("%s (before=%v): refusal changed the checkout, the saved run, the runs or the provider\nbefore %v\nafter  %v", name, before, snap, after)
+	}
+}
+
+func rwaccAppend(e *env, rel, text string) func() {
+	return func() {
+		p := filepath.Join(e.root, rel)
+		b, err := os.ReadFile(p)
+		if err != nil {
+			e.t.Fatal(err)
+		}
+		if err := os.WriteFile(p, append(b, text...), 0o644); err != nil {
+			e.t.Fatal(err)
+		}
+	}
+}
+
+func rwaccTree(e *env, ref string) string { return e.gitOut("rev-parse", ref+"^{tree}") }
+
+func TestRWACC(t *testing.T) {
+	ctx := context.Background()
+	switch c := os.Getenv("RWACC_CASE"); c {
+	case "lands":
+		e, id, logs := rwaccStopped(t, "bad")
+		start := e.head()
+		doc, _ := e.checkpoint(id)
+		saved := e.runFiles(id)
+		e.write("app.txt", "green\n")
+		f := e.prov
+		f.then(submit(f, rwaccApprove))
+		in := rwaccInput(e, id)
+		s, _, _ := e.session()
+		runs, calls := len(e.runIDs()), f.count()
+		setups, checks := rwaccLines(logs, "setup.log"), rwaccLines(logs, "check.log")
+		plan, err := in.PrepareCorrection(ctx, s)
+		if err != nil || plan.HeldReason != "" {
+			t.Fatalf("preparation: %v %+v", err, plan)
+		}
+		eq(t, "build id", plan.BuildID, id)
+		eq(t, "saved candidate tree", plan.SavedCandidateTree, doc["candidate"].(string))
+		if plan.CorrectedTree == "" || plan.CorrectedTree == plan.SavedCandidateTree {
+			t.Fatalf("corrected tree %q must be a new tree", plan.CorrectedTree)
+		}
+		eq(t, "changed paths", plan.ChangedPaths, []string{"app.txt"})
+		if len(e.runIDs()) != runs || f.count() != calls || e.head() != start || rwaccLines(logs, "check.log") != checks {
+			t.Fatal("preparation created a run, a request, a commit or ran a check")
+		}
+		code, err := in.ExecuteCorrection(ctx, s, plan)
+		if code != 0 || err != nil {
+			t.Fatalf("continuation: %d %v", code, err)
+		}
+		eq(t, "commits", e.gitOut("rev-list", "--count", start+"..HEAD"), "1")
+		eq(t, "committed tree is the corrected tree", rwaccTree(e, "HEAD"), plan.CorrectedTree)
+		eq(t, "committed", e.gitOut("show", "HEAD:app.txt"), "green")
+		if !reflect.DeepEqual(saved, e.runFiles(id)) {
+			t.Fatal("the original run's checkpoint, result or evidence changed")
+		}
+		if rwaccLines(logs, "setup.log") <= setups || rwaccLines(logs, "check.log") <= checks {
+			t.Fatal("setup and the configured checks did not run again on the corrected tree")
+		}
+		reviews := len(f.reviewRequests())
+		if reviews < 1 || f.count()-calls != reviews {
+			t.Fatalf("want a fresh independent review and no builder request, got %d reviewer of %d new requests", reviews, f.count()-calls)
+		}
+		var child string
+		for _, r := range e.runIDs() {
+			if r != id {
+				child = r
+			}
+		}
+		if len(e.runIDs()) != runs+1 || child == "" {
+			t.Fatalf("want exactly one new run: %v", e.runIDs())
+		}
+		entries, _ := os.ReadDir(e.runPath(child, ""))
+		var all strings.Builder
+		for _, en := range entries {
+			if !en.IsDir() {
+				b, _ := os.ReadFile(e.runPath(child, en.Name()))
+				all.Write(b)
+			}
+		}
+		contains(t, "new run record", all.String(), id)
+		contains(t, "new run record", all.String(), plan.CorrectedTree)
+		eq(t, "new run outcome", e.result(child)["outcome"], any("landed"))
+	case "custody":
+		muts := []struct {
+			name   string
+			before bool
+			apply  func(e *env, id string) func()
+		}{
+			{"approval", true, func(e *env, id string) func() {
+				return rwaccAppend(e, ".kogen/local/approvals/fixture.json", "\n")
+			}},
+			{"checkpoint", false, func(e *env, id string) func() {
+				return rwaccAppend(e, ".kogen/local/runs/"+id+"/checkpoint.json", "\n")
+			}},
+			{"start commit", true, func(e *env, id string) func() {
+				return func() { e.run("git", "commit", "--allow-empty", "-qm", "moved") }
+			}},
+			{"protected baseline", true, func(e *env, id string) func() {
+				return rwaccAppend(e, project.FeaturePath(testSlug), "# changed\n")
+			}},
+			{"index", true, func(e *env, id string) func() {
+				return func() { e.write("staged.txt", "x\n"); e.run("git", "add", "staged.txt") }
+			}},
+			{"unrelated file", true, func(e *env, id string) func() {
+				return func() { e.write(".kogen/intents/other/notes.md", "unrelated\n") }
+			}},
+		}
+		for _, m := range muts {
+			for _, before := range []bool{false, true} {
+				if before && !m.before {
+					continue
+				}
+				e, id, _ := rwaccStopped(t, "bad")
+				e.write("app.txt", "green\n")
+				rwaccRefused(t, m.name, e, id, before, m.apply(e, id))
+			}
+		}
+	case "protected":
+		for _, rel := range []string{project.IntentMDPath(testSlug), project.FeaturePath(testSlug), stepsFile} {
+			for _, before := range []bool{false, true} {
+				e, id, _ := rwaccStopped(t, "bad")
+				e.write("app.txt", "green\n")
+				rwaccRefused(t, rel, e, id, before, rwaccAppend(e, rel, "\n// corrected\n"))
+			}
+		}
+	case "stop-reason":
+		// Preparation itself is held for a Build that did not stop as no_progress.
+		e := newEnv(t)
+		id, _ := e.interruptedAtRequest(e.prov.calls("write_file", map[string]any{"path": "app.txt", "content": "candidate\n"}))
+		e.credentials()
+		rwaccRefused(t, "interrupted", e, id, true, func() { e.write("app.txt", "corrected\n") })
+		e = newEnv(t)
+		cid, _ := e.commitFailedBuild()
+		e.fixSigner()
+		e.credentials()
+		rwaccRefused(t, "commit failed", e, cid, true, func() { e.write("app.txt", "corrected\n") })
+	case "old-green":
+		for _, v := range []struct{ name, word, content string }{
+			{"configured check", "bad", "bad\n"},
+			{"acceptance scenario", "bad", "red\nextra\n"},
+		} {
+			e, id, logs := rwaccStopped(t, v.word)
+			start := e.head()
+			e.write("app.txt", v.content)
+			f := e.prov
+			in := rwaccInput(e, id)
+			s, _, _ := e.session()
+			plan, err := in.PrepareCorrection(ctx, s)
+			if err != nil {
+				t.Fatalf("%s: preparation: %v", v.name, err)
+			}
+			snap := rwaccSnapshot(e, id)
+			checks := rwaccLines(logs, "check.log")
+			code, err := in.ExecuteCorrection(ctx, s, plan)
+			if code == 0 || err == nil {
+				t.Fatalf("%s: a failing corrected candidate was not refused: %d %v", v.name, code, err)
+			}
+			eq(t, v.name+" head", e.head(), start)
+			eq(t, v.name+" commits", e.gitOut("rev-list", "--count", start+"..HEAD"), "0")
+			eq(t, v.name+" candidate stays", e.read("app.txt"), v.content)
+			eq(t, v.name+" reviews", len(f.reviewRequests()), 0)
+			eq(t, v.name+" provider", f.count(), snap["calls"].(int))
+			if !reflect.DeepEqual(snap["files"], e.runFiles(id)) {
+				t.Fatalf("%s: the original run changed", v.name)
+			}
+			if v.name == "configured check" && rwaccLines(logs, "check.log") <= checks {
+				t.Fatalf("%s: the configured check did not run on the corrected tree", v.name)
+			}
+		}
+		// A review repair is verified fresh before commit.
+		e, id, logs := rwaccStopped(t, "broken")
+		start := e.head()
+		e.write("app.txt", "good\n")
+		f := e.prov
+		approve := map[string]any{"verdict": "approve", "findings": []any{}}
+		f.then(
+			f.calls(append(writeApp("broken\n"), "submit_review", approve)...),
+			f.calls(append(writeApp("reviewer repaired\n"), "submit_review", approve)...),
+		)
+		checks := rwaccLines(logs, "check.log")
+		in := rwaccInput(e, id)
+		s, _, _ := e.session()
+		plan, err := in.PrepareCorrection(ctx, s)
+		if err != nil {
+			t.Fatalf("repair: preparation: %v", err)
+		}
+		code, err := in.ExecuteCorrection(ctx, s, plan)
+		if code != 0 || err != nil {
+			t.Fatalf("repair: continuation: %d %v", code, err)
+		}
+		eq(t, "repair commits", e.gitOut("rev-list", "--count", start+"..HEAD"), "1")
+		eq(t, "repair committed", e.gitOut("show", "HEAD:app.txt"), "reviewer repaired")
+		reqs := f.reviewRequests()
+		if len(reqs) != 2 {
+			t.Fatalf("%d review requests, want 2", len(reqs))
+		}
+		contains(t, "second review request", requestText(reqs[1]), "Final verification of your repairs failed.")
+		if rwaccLines(logs, "check.log") < checks+3 {
+			t.Fatalf("the corrected tree, the failed repair and the final repair were not each verified: %d new check runs", rwaccLines(logs, "check.log")-checks)
+		}
+	case "bound":
+		e, id, _ := rwaccStopped(t, "bad")
+		start := e.head()
+		e.write("app.txt", "green\n")
+		f := e.prov
+		f.then(submit(f, rwaccApprove))
+		in := rwaccInput(e, id)
+		s, _, _ := e.session()
+		plan, err := in.PrepareCorrection(ctx, s)
+		if err != nil {
+			t.Fatalf("preparation: %v", err)
+		}
+		refuse := func(name string, p CorrectionPlan) {
+			snap := rwaccSnapshot(e, id)
+			code, err := in.ExecuteCorrection(ctx, s, p)
+			if code == 0 || err == nil {
+				t.Fatalf("%s: not refused: %d %v", name, code, err)
+			}
+			if after := rwaccSnapshot(e, id); !reflect.DeepEqual(snap, after) {
+				t.Fatalf("%s: refusal changed state\n%v\n%v", name, snap, after)
+			}
+		}
+		substituted := plan
+		substituted.CorrectedTree = plan.SavedCandidateTree
+		refuse("substituted corrected tree", substituted)
+		invented := plan
+		invented.CorrectedTree = strings.Repeat("0", len(plan.CorrectedTree))
+		refuse("unknown corrected tree", invented)
+		e.write("app.txt", "other\n")
+		refuse("changed corrected tree", plan)
+		e.write("app.txt", "green\n")
+		code, err := in.ExecuteCorrection(ctx, s, plan)
+		if code != 0 || err != nil {
+			t.Fatalf("continuation: %d %v", code, err)
+		}
+		landed, runs, calls := e.head(), e.runIDs(), f.count()
+		eq(t, "commits", e.gitOut("rev-list", "--count", start+"..HEAD"), "1")
+		in.ExecuteCorrection(ctx, s, plan)
+		eq(t, "head after repeat", e.head(), landed)
+		eq(t, "commits after repeat", e.gitOut("rev-list", "--count", start+"..HEAD"), "1")
+		eq(t, "runs after repeat", e.runIDs(), runs)
+		eq(t, "requests after repeat", f.count(), calls)
+	default:
+		t.Fatalf("unknown RWACC_CASE %q", c)
+	}
+	os.Stdout.WriteString("\nRWACC_PASS\n")
+}

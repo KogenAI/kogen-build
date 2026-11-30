@@ -170,6 +170,15 @@ func resumePreflight(ctx context.Context, s *sys.Session, in ResumeInput, repo *
 	if b.Run.ID != id || b.Run.Dir != runDir || b.Run.LogPath != filepath.Join(runDir, "log.jsonl") || b.GitIndex != gitIndex {
 		return refuse(id, "checkpoint run/index paths changed", "")
 	}
+	if evidence.correction {
+		if outcome := runOutcome(root, id); outcome != "no_progress" {
+			why := "the Build's recorded outcome is " + outcome
+			if outcome == "" {
+				why = "the Build has no recorded outcome"
+			}
+			return refuse(id, why+"; the corrected-candidate continuation only accepts a Build that stopped as no_progress", "")
+		}
+	}
 	head := repo.Head()
 	if c := b.Continuation; c.Stage == StageLanded && head == c.Commit {
 		parent, err1 := repo.Resolve(c.Commit + "^")
@@ -267,7 +276,21 @@ func resumePreflight(ctx context.Context, s *sys.Session, in ResumeInput, repo *
 	if err != nil {
 		return err
 	}
-	if candidate != doc.Candidate && !b.reviewBlocked() {
+	if evidence.correction {
+		evidence.candidate = candidate
+		paths, err := b.observedChanges(doc.Candidate, candidate)
+		if err != nil {
+			return err
+		}
+		evidence.changed = paths
+		// Unrelated work is refused: any path under .kogen/ outside the ignored .kogen/local/
+		// state. Protected-baseline paths are already refused by the baseline digest check above.
+		for _, p := range paths {
+			if strings.HasPrefix(p, ".kogen/") && !strings.HasPrefix(p, ".kogen/local/") {
+				return refuse(id, "unrelated path changed: "+p, "")
+			}
+		}
+	} else if candidate != doc.Candidate && !b.reviewBlocked() {
 		paths, err := b.observedChanges(doc.Candidate, candidate)
 		if err != nil {
 			return err
@@ -333,6 +356,12 @@ type resumeEvidence struct {
 	doc               Checkpoint
 	raw, currentIndex []byte
 	refreshed, landed bool
+	// correction marks the corrected-candidate continuation: the saved-candidate-tree equality
+	// check is replaced by the no_progress outcome gate and the unrelated-path gate, and the
+	// observed candidate tree and changed paths are kept for the CorrectionPlan.
+	correction bool
+	candidate  string
+	changed    []string
 }
 
 func resumeLocked(ctx context.Context, s *sys.Session, in ResumeInput, repo *git.Repo, out **Attempt) error {
@@ -353,6 +382,16 @@ func continueResume(ctx context.Context, s *sys.Session, in ResumeInput, repo *g
 	if evidence.landed {
 		return nil
 	}
+	if err := startResumedRun(s, in, repo, evidence, out); err != nil {
+		return err
+	}
+	return evidence.b.resumeStage(ctx)
+}
+
+// startResumedRun starts the one new run bound to the original Build: the parent/root link, the
+// inherited facts, the custody copy of the user's index and the initial checkpoint. It is shared
+// by plain Resume and the corrected-candidate continuation; the caller then drives its own stage.
+func startResumedRun(s *sys.Session, in ResumeInput, repo *git.Repo, evidence resumeEvidence, out **Attempt) error {
 	b := evidence.b
 	b.repo = repo
 	b.observationEnv = nil
@@ -389,8 +428,5 @@ func continueResume(ctx context.Context, s *sys.Session, in ResumeInput, repo *g
 	}
 	run.Event(event)
 	run.Event(agent.BudgetEvent(in.Deps.Client))
-	if err := b.Save(b.Continuation); err != nil {
-		return err
-	}
-	return b.resumeStage(ctx)
+	return b.Save(b.Continuation)
 }

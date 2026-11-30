@@ -142,6 +142,52 @@ and landing policy. This adapter transfers no checkout, rebinds no inode, recons
 no work and changes no customer records. The sponsors row remains held and its
 separate unusable-checkout reconstruction item is not resolved or delivered here.
 
+## Corrected-candidate continuation of a no_progress Build
+
+When a Build stopped as `no_progress` and its saved candidate has since been corrected in the
+checkout under the same approved Intent, plain Resume refuses the changed candidate tree. The
+corrected-candidate continuation is a separate, explicit operation for exactly that case; it never
+infers correction authority, and plain Resume, definite commit-failure Resume, already-landed
+handling, the other stop reasons and protected-contract Recover keep their existing behavior. No
+standalone CLI mode, flag, environment variable or setting is added. The typed library entry points
+on `build.ResumeInput`, beside the continuation adapter above, are:
+
+```go
+PrepareCorrection(ctx context.Context, s *sys.Session) (build.CorrectionPlan, error)
+ExecuteCorrection(ctx context.Context, s *sys.Session, plan build.CorrectionPlan) (int, error)
+```
+
+`CorrectionPlan` has string fields `BuildID`, `Slug`, `Root`, `Start`, `Stage`, `HeldReason`,
+`CheckpointSHA256`, `ApprovalSHA256`, `ContractSHA256`, `SavedCandidateTree`, `CorrectedTree` and
+`ChangedPaths` (a never-nil `[]string`), serialized as their snake_case. `SavedCandidateTree` is the
+checkpoint's saved candidate tree; `CorrectedTree` is the checkout's current candidate tree computed
+with private Git objects; `ChangedPaths` lists the paths between them.
+
+Preparation is model-free and has no effect: no run, provider request, check, checkout write or
+commit. It returns the plan even on refusal, with `HeldReason` holding the refusal detail (empty when
+the correction is acceptable) and a non-nil error that is the same structured refusal; known saved
+identities are still filled. It reuses the native resume preflight for custody (original Build ID,
+exact checkpoint bytes, start commit equals HEAD, exact saved approval bytes, protected baseline
+digests and configuration, saved Intent text, checkout identity and run/index paths, and staged index
+custody including the allowed stat-cache refresh), replacing only the saved-candidate-tree equality
+check. A Build whose recorded outcome (`result.json`) is not `no_progress` is refused already at
+preparation. A change to any protected-baseline path, or any changed path under `.kogen/` outside the
+ignored `.kogen/local/` state, is refused; protected-contract recovery stays on `recover`.
+
+Execution takes the ordinary Build lock, re-observes everything, and refuses before any effect unless
+the re-observed plan equals `plan` exactly (a substituted, unknown or changed corrected tree is
+refused). It then starts one new run bound to the original Build and runs fresh setup, the whole
+original acceptance, every configured check and the model gate on the corrected tree, a fresh
+independent review, verification of any review repair, and the commit of only the exact tree that
+passed verification and review. No earlier green pass or check ledger entry of another tree
+authorizes anything, and the continuation does not start builder rounds: a corrected candidate that
+fails any original scenario or configured check stays uncommitted (edits left in place, HEAD
+unchanged, no review started, no provider request). The original checkpoint, failed attempt,
+candidate evidence and run directory are preserved unchanged; the new run's record names the original
+Build ID and the corrected tree. A completed continuation is never repeated: executing the same plan
+again after landing creates no further commit, run or provider request. It returns the phase exit
+code (0 landed, 1 refusal or stop) and an error for a refusal or stop.
+
 ## Safe reconstruction of the held Problem20 consumer
 
 `reconstruct` and `reconstruction` are two further standalone modes. They serve exactly one
