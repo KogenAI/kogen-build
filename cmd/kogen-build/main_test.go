@@ -146,7 +146,7 @@ func TestStandaloneUsageRefusals(t *testing.T) {
 		args []string
 		want []string
 	}{
-		{"no mode", nil, []string{"build", "--slug", "resume", "--id", "prepare-continuation", "--binding", "reconstruct", "--evidence", "--archive", "reconstruction", "--item"}},
+		{"no mode", nil, []string{"build --project <checkout> --slug <slug>", "resume --project <checkout> --id <build-id>", "prepare-continuation --project <checkout> --id <build-id> --binding <file>", "reconstruct --project <checkout> --evidence <file> --archive <absolute-new-directory>", "reconstruction --project <checkout> --item <queue-item-id>"}},
 		{"malformed binding", []string{"prepare-continuation", "--project", dir, "--id", "abcdef12", "--binding", binding}, []string{"--binding", binding, "unexpected end of JSON input"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
