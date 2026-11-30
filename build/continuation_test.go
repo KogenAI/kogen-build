@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"strings"
 	"testing"
 
 	"github.com/KogenAI/kogen-coordinator/git"
@@ -129,5 +130,37 @@ func TestContinuationUnknownCheckpointFacts(t *testing.T) {
 		if plan.RequiredChecks == nil || plan.RequiredRoles == nil {
 			t.Fatal("empty work lists must be arrays")
 		}
+	}
+}
+
+func TestContinuationStalePlanRefusedBeforeAdmission(t *testing.T) {
+	e := newEnv(t)
+	id, _ := e.interruptedAtRequest(e.prov.calls("write_file", map[string]any{"path": "app.txt", "content": "candidate\n"}))
+	s, _, _ := e.session()
+	in := ResumeInput{Deps: e.deps(), Project: e.root, ID: id}
+	binding := ContinuationBinding{Host: "host", Claim: "claim", Attempt: "attempt", RequestRevision: "rev3", RequestHash: "request"}
+	plan, err := in.PrepareContinuation(context.Background(), s, binding)
+	if err != nil {
+		t.Fatal(err)
+	}
+	e.write("app.txt", "changed after preparation\n")
+	runs, calls := len(e.runIDs()), e.prov.count()
+	admissions := 0
+	admit := func(_ context.Context, _ ContinuationPlan, _ ContinuationBinding) error {
+		admissions++
+		return nil
+	}
+	code, err := in.ExecuteContinuation(context.Background(), s, plan, binding, admit)
+	if code != 1 || err == nil || !strings.Contains(err.Error(), "app.txt") {
+		t.Fatalf("stale plan was not refused naming the changed candidate: %d %v", code, err)
+	}
+	if admissions != 0 {
+		t.Fatalf("admission callback ran %d times on a stale plan, want 0", admissions)
+	}
+	if len(e.runIDs()) != runs {
+		t.Fatalf("stale plan created a run: %d, want %d", len(e.runIDs()), runs)
+	}
+	if e.prov.count() != calls {
+		t.Fatalf("stale plan made a provider request: %d, want %d", e.prov.count(), calls)
 	}
 }
