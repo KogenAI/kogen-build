@@ -262,6 +262,16 @@ func TestFinalVerificationFailuresReturnToTheSameReviewerContext(t *testing.T) {
 	// The failed pass belongs to the reviewer: no builder round started.
 	eq(t, "requests", f.count(), 3)
 	eq(t, "rounds", len(eventsNamed(e.events(id), "pass")), 3)
+	repairs := eventsNamed(e.events(id), "review_repair")
+	eq(t, "automatic decisions", len(repairs), 1)
+	eq(t, "repair", repairs[0]["repair"], any(map[string]any{"disposition": "automatic", "reason": "failed_verification"}))
+	ref := repairs[0]["evidence"].(map[string]any)
+	eq(t, "failed pass", ref["pass"], any(float64(2)))
+	eq(t, "failed check", ref["check"], any("tidy"))
+	eq(t, "failed status", ref["status"], any(float64(1)))
+	if _, ok := res["terminal_stop"]; ok {
+		t.Fatal("landed result has a terminal stop")
+	}
 }
 
 func TestOneInvalidVerdictIsSentBackAndASecondEndsTheBuild(t *testing.T) {
@@ -284,6 +294,10 @@ func TestOneInvalidVerdictIsSentBackAndASecondEndsTheBuild(t *testing.T) {
 		id := e.onlyRun()
 		review := e.jsonFile(e.runPath(id, "review-1.json"))
 		eq(t, "attempts", len(review["attempts"].([]any)), 1)
+		eq(t, "automatic repair", len(eventsNamed(e.events(id), "review_repair")), 0)
+		if _, ok := e.result(id)["terminal_stop"]; ok {
+			t.Fatal("approval landed with terminal stop")
+		}
 	})
 	t.Run("problems sent back", func(t *testing.T) {
 		cases := map[string]struct {
@@ -352,6 +366,10 @@ func TestOneInvalidVerdictIsSentBackAndASecondEndsTheBuild(t *testing.T) {
 		contains(t, "retry", requestText(reqs[1]), "Not a valid verdict: the review ended without calling submit_review. Call submit_review.")
 		eq(t, "outcome", e.result(id)["outcome"], any("review_invalid"))
 		eq(t, "reviews", e.result(id)["reviews"], any(float64(2)))
+		stop := e.result(id)["terminal_stop"].(map[string]any)
+		eq(t, "repair decision", stop["repair"], any(map[string]any{"disposition": "handed_off", "reason": "no_valid_verdict"}))
+		eq(t, "checkpoint", stop["resume_checkpoint"], any(map[string]any{"run_id": id, "stage": "review_only"}))
+		eq(t, "unknown evidence", stop["evidence"], nil)
 	})
 }
 
@@ -503,6 +521,16 @@ func TestABlockedReviewStopsAndAnExplicitResumeReopensItUnderTheSameReviewer(t *
 	res := e.result(id)
 	eq(t, "outcome", res["outcome"], any("review_blocked"))
 	eq(t, "reviews", res["reviews"], any(float64(1)))
+	eq(t, "zero repairs", res["repairs"], any(float64(0)))
+	stop := res["terminal_stop"].(map[string]any)
+	eq(t, "repair handoff", stop["repair"], any(map[string]any{"disposition": "handed_off", "reason": "valid_blocking_verdict"}))
+	receipt, err := os.ReadFile(e.runPath(id, "review-1.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	hash := sha256.Sum256(receipt)
+	eq(t, "receipt reference", stop["evidence"], any(map[string]any{"kind": "review_receipt", "run_id": id, "review": float64(1), "sha256": fmt.Sprintf("%x", hash)}))
+	eq(t, "outcome stop", eventsNamed(e.events(id), "outcome")[0]["terminal_stop"], any(stop))
 	cont, _ := sessionOfRun(t, e, id)
 	eq(t, "stage", cont["stage"], any("review_verify"))
 	original, err := os.ReadFile(e.runPath(id, "checkpoint.json"))
@@ -1656,6 +1684,11 @@ func TestANativeReviewersFreshApprovalCommitsTheDeliveredContents(t *testing.T) 
 	eq(t, "committed", e.gitOut("show", "HEAD:app.txt"), "changed outside")
 	eq(t, "review requests", len(f.reviewRequests()), 2)
 	eq(t, "repairs", e.result(e.onlyRun())["repairs"], any(float64(1)))
+	repairs := eventsNamed(e.events(e.onlyRun()), "review_repair")
+	eq(t, "green tree decisions", len(repairs), 1)
+	eq(t, "green tree repair", repairs[0]["repair"], any(map[string]any{"disposition": "automatic", "reason": "changed_tree_needs_review"}))
+	eq(t, "green tree evidence", repairs[0]["evidence"], nil)
+	eq(t, "green tree owner", repairs[0]["next_owner"], any("review"))
 }
 
 func TestANativeReviewersOwnShellRepairIsBoundAndLandsInOneRequest(t *testing.T) {

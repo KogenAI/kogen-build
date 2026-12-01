@@ -1,0 +1,78 @@
+{
+  "correct": {
+    "files": {
+      "build/host.go": {
+        "patch": "--- a/build/host.go\n+++ b/build/host.go\n@@ -2,6 +2,10 @@\n \n import (\n \t\"context\"\n+\t\"crypto/sha256\"\n+\t\"fmt\"\n+\n+\t\"github.com/KogenAI/kogen-executor/core\"\n \t\"slices\"\n \t\"strings\"\n \n@@ -173,6 +177,13 @@\n }\n func (e reviewEnv) Repaired() error {\n \te.b.Repairs++\n+\tif c := e.b.Continuation; c.Stage == StageReview && c.Pass != nil {\n+\t\treason := \"failed_verification\"\n+\t\tif c.Pass.Green {\n+\t\t\treason = \"changed_tree_needs_review\"\n+\t\t}\n+\t\te.b.Run.Event(map[string]any{\"event\": \"review_repair\", \"review\": e.b.Review, \"repair\": repairDecision(\"automatic\", reason), \"next_owner\": \"review\", \"evidence\": e.b.failedCheck(c.Pass)})\n+\t}\n \treturn e.b.Track()\n }\n func (e reviewEnv) Executor(x *ExecutorState) { e.b.ReviewExecutor = x }\n@@ -186,6 +197,18 @@\n }\n func (e reviewEnv) Event(event map[string]any) { e.b.Run.Event(event) }\n func (e reviewEnv) Write(name string, data any) error {\n-\treturn e.b.Run.Write(name, e.b.annotateReview(name, data))\n+\tdata = e.b.annotateReview(name, data)\n+\tif err := e.b.Run.Write(name, data); err != nil {\n+\t\treturn err\n+\t}\n+\tif name == review.File(e.b.Review) {\n+\t\te.b.terminalReviewReceipt = nil\n+\t\tif m, ok := data.(map[string]any); ok && m[\"verdict\"] == \"changes\" {\n+\t\t\tif raw, err := core.EncodeJSON(data); err == nil {\n+\t\t\t\te.b.terminalReviewReceipt = map[string]any{\"kind\": \"review_receipt\", \"run_id\": e.b.Run.ID, \"review\": e.b.Review, \"sha256\": fmt.Sprintf(\"%x\", sha256.Sum256(append(raw, '\\n')))}\n+\t\t\t}\n+\t\t}\n+\t}\n+\treturn nil\n }\n func (e reviewEnv) Err() error { return e.b.s.Err() }\n"
+      },
+      "build/stop.go": {
+        "patch": "--- a/build/stop.go\n+++ b/build/stop.go\n@@ -94,6 +94,7 @@\n \tb.s.Puts(fmt.Sprintf(\"stopped %s: interrupted (Build %s)\", b.Slug, b.Run.ID))\n \tb.s.Puts(fmt.Sprintf(\"candidate/interrupted: Build %s stopped by %s; edits are left in place\", b.Run.ID, signal))\n \tb.reportBaselineStop()\n+\tb.facts.fail(sys.Fail(\"candidate\", \"interrupted\", \"\", 1))\n \treturn b.details(\"interrupted\", true, nil)\n }\n \n@@ -140,7 +141,11 @@\n \t\tb.putSpend()\n \t\tb.s.Puts(\"  run log: \" + b.Run.LogPath)\n \t}\n-\toutcome := map[string]any{\"event\": \"outcome\", \"outcome\": reason}\n+\tif err := b.Save(b.Continuation); err != nil {\n+\t\treturn err\n+\t}\n+\tterminal := b.terminalStop()\n+\toutcome := map[string]any{\"event\": \"outcome\", \"outcome\": reason, \"terminal_stop\": terminal}\n \tif providerFailure != nil {\n \t\toutcome[\"provider_failure\"] = providerFailure\n \t}\n@@ -149,7 +154,10 @@\n \t\toutcome[\"baseline_check\"] = b.baselineStop\n \t}\n \tb.Run.Event(outcome)\n-\textra := map[string]any{\"edited\": core.NonNil(edited), \"still_failing\": still}\n+\tif err := b.Run.TakeLogErr(); err != nil {\n+\t\treturn err\n+\t}\n+\textra := map[string]any{\"edited\": core.NonNil(edited), \"still_failing\": still, \"terminal_stop\": terminal}\n \tif b.Blocker != nil {\n \t\textra[\"blocker\"] = b.Blocker\n \t}\n@@ -161,9 +169,6 @@\n \t\textra[\"baseline_check\"] = b.baselineStop\n \t}\n \tif err := b.Run.Write(\"result.json\", b.result(reason, extra)); err != nil {\n-\t\treturn err\n-\t}\n-\tif err := b.Save(b.Continuation); err != nil {\n \t\treturn err\n \t}\n \tif err := b.facts.update(b, \"\", reason); err != nil {\n"
+      },
+      "build/build.go": {
+        "patch": "--- a/build/build.go\n+++ b/build/build.go\n@@ -63,7 +63,8 @@\n \t// env is the previous builder pass's environment failures (envfailure.go).\n \tenv envMemory\n \t// invalid is the review that just ended without a valid verdict (review_retry.go).\n-\tinvalid *invalidReview\n+\tinvalid               *invalidReview\n+\tterminalReviewReceipt map[string]any\n \t// force is the tool the request being sent must call (RequestSpec.ForceTool), so that the\n \t// size measured for it is that of the request actually sent.\n \tforce string\n"
+      },
+      "build/terminal_stop.go": "package build\n\nimport (\n\t\"regexp\"\n\t\"slices\"\n\n\t\"github.com/KogenAI/kogen-review/review\"\n\t\"github.com/KogenAI/kogen-verification/verify\"\n)\n\nvar stopSafeID = regexp.MustCompile(`^[A-Za-z0-9._:-]{1,64}$`)\n\nfunc stopID(v string) any {\n\tif stopSafeID.MatchString(v) {\n\t\treturn v\n\t}\n\treturn nil\n}\n\nfunc repairDecision(disposition, reason string) map[string]any {\n\treturn map[string]any{\"disposition\": disposition, \"reason\": reason}\n}\n\nfunc (b *Attempt) failedCheck(p *verify.Pass) any {\n\tif p == nil || p.Green || p.N < 1 {\n\t\treturn nil\n\t}\n\tfor index, name := range p.Failing {\n\t\tif !stopSafeID.MatchString(name) {\n\t\t\tcontinue\n\t\t}\n\t\tvar status any\n\t\tfor _, c := range p.Checks {\n\t\t\tif c.Name == name && c.Status != 0 {\n\t\t\t\tstatus = c.Status\n\t\t\t\tbreak\n\t\t\t}\n\t\t}\n\t\tif status == nil && name == \"acceptance\" && p.Acceptance != nil && p.Acceptance.Status != 0 {\n\t\t\tstatus = p.Acceptance.Status\n\t\t}\n\t\t_ = index\n\t\treturn map[string]any{\"kind\": \"verification_failure\", \"run_id\": b.Run.ID, \"pass\": p.N, \"tree\": stopID(p.Tree), \"check\": name, \"status\": status}\n\t}\n\treturn nil\n}\n\nfunc (b *Attempt) terminalStop() map[string]any {\n\tphase, _ := b.facts.record[\"phase\"].(string)\n\tswitch phase {\n\tcase \"reviewing\":\n\t\tphase = \"review\"\n\tcase \"building\":\n\t\tphase = \"build\"\n\tcase \"verifying\":\n\t\tphase = \"verification\"\n\t}\n\te, c := b.facts.failure, b.Continuation\n\tvar reason, repair, resume, owner, evidence any\n\tif e != nil {\n\t\treason = map[string]any{\"category\": stopID(e.Class), \"kind\": stopID(e.Reason)}\n\t}\n\tsupported := validContinuation(&c) && b.Blocker == nil && !slices.Contains([]string{StageStartup, StageTool, StageCommit, StageLanded}, c.Stage)\n\tif e != nil && slices.Contains([]string{\"baseline_changed\", \"head_moved\"}, e.Reason) {\n\t\tsupported = false\n\t}\n\tif supported {\n\t\tresume = map[string]any{\"run_id\": b.Run.ID, \"stage\": c.Stage}\n\t\tswitch c.Stage {\n\t\tcase StageReview, StageReviewOnly, StageReviewVerify, StageReviewRetry:\n\t\t\towner = \"review\"\n\t\tcase StageBuilder, StageUsageLimit, StageBuilderVerify:\n\t\t\towner = \"build\"\n\t\t}\n\t}\n\tif phase == \"verification\" && b.LastPass != nil && b.LastPass.N == b.Pass {\n\t\tevidence = b.failedCheck(b.LastPass)\n\t}\n\tif e != nil && e.Class == \"candidate\" {\n\t\tswitch e.Reason {\n\t\tcase \"review_blocked\":\n\t\t\tif sess, err := review.DecodeSession(c.Review); err == nil && c.Stage == StageReviewVerify && sess.SyntheticBlock {\n\t\t\t\tphase, evidence = \"verification\", b.failedCheck(c.Pass)\n\t\t\t\trepair = repairDecision(\"handed_off\", \"repair_limit_reached\")\n\t\t\t} else if b.terminalReviewReceipt != nil && b.LastReview != nil && b.LastReview.N == b.Review && b.LastReview.Verdict == \"changes\" {\n\t\t\t\tphase, evidence = \"review\", b.terminalReviewReceipt\n\t\t\t\trepair = repairDecision(\"handed_off\", \"valid_blocking_verdict\")\n\t\t\t}\n\t\tcase \"review_invalid\":\n\t\t\tif c.Stage == StageReviewOnly && supported {\n\t\t\t\tphase, evidence = \"review\", nil\n\t\t\t\trepair = repairDecision(\"handed_off\", \"no_valid_verdict\")\n\t\t\t}\n\t\t}\n\t}\n\treturn map[string]any{\"phase\": stopID(phase), \"reason\": reason, \"repair\": repair, \"resume_checkpoint\": resume, \"next_owner\": owner, \"evidence\": evidence}\n}\n"
+    }
+  },
+  "wrong": [
+    {
+      "name": "stop lacks its observed handoff reason",
+      "scenario": "A valid changes verdict hands off with zero repairs",
+      "step": "Then build-terminal-repair-disposition: the stop explains the unchanged repair count and identifies the exact Review receipt and checkpoint",
+      "files": {
+        "build/terminal_stop.go": {
+          "patch": "--- a/build/terminal_stop.go\n+++ b/build/terminal_stop.go\n@@ -84,7 +84,7 @@\n \t\t\t\trepair = repairDecision(\"handed_off\", \"repair_limit_reached\")\n \t\t\t} else if b.terminalReviewReceipt != nil && b.LastReview != nil && b.LastReview.N == b.Review && b.LastReview.Verdict == \"changes\" {\n \t\t\t\tphase, evidence = \"review\", b.terminalReviewReceipt\n-\t\t\t\trepair = repairDecision(\"handed_off\", \"valid_blocking_verdict\")\n+\t\t\t\trepair = repairDecision(\"handed_off\", \"review_blocked\")\n \t\t\t}\n \t\tcase \"review_invalid\":\n \t\t\tif c.Stage == StageReviewOnly && supported {\n"
+        }
+      }
+    },
+    {
+      "name": "receipt identity does not bind exact bytes",
+      "scenario": "A valid changes verdict hands off with zero repairs",
+      "step": "Then build-terminal-repair-disposition: the stop explains the unchanged repair count and identifies the exact Review receipt and checkpoint",
+      "files": {
+        "build/host.go": {
+          "patch": "--- a/build/host.go\n+++ b/build/host.go\n@@ -205,7 +205,7 @@\n \t\te.b.terminalReviewReceipt = nil\n \t\tif m, ok := data.(map[string]any); ok && m[\"verdict\"] == \"changes\" {\n \t\t\tif raw, err := core.EncodeJSON(data); err == nil {\n-\t\t\t\te.b.terminalReviewReceipt = map[string]any{\"kind\": \"review_receipt\", \"run_id\": e.b.Run.ID, \"review\": e.b.Review, \"sha256\": fmt.Sprintf(\"%x\", sha256.Sum256(append(raw, '\\n')))}\n+\t\t\t\te.b.terminalReviewReceipt = map[string]any{\"kind\": \"review_receipt\", \"run_id\": e.b.Run.ID, \"review\": e.b.Review, \"sha256\": fmt.Sprintf(\"%x\", sha256.Sum256(raw))}\n \t\t\t}\n \t\t}\n \t}\n"
+        }
+      }
+    },
+    {
+      "name": "repair has no failed check reference",
+      "scenario": "A failed check is repaired automatically by Review",
+      "step": "Then build-terminal-repair-disposition: the trace records automatic repair of the exact failed check before landing",
+      "files": {
+        "build/host.go": {
+          "patch": "--- a/build/host.go\n+++ b/build/host.go\n@@ -182,7 +182,7 @@\n \t\tif c.Pass.Green {\n \t\t\treason = \"changed_tree_needs_review\"\n \t\t}\n-\t\te.b.Run.Event(map[string]any{\"event\": \"review_repair\", \"review\": e.b.Review, \"repair\": repairDecision(\"automatic\", reason), \"next_owner\": \"review\", \"evidence\": e.b.failedCheck(c.Pass)})\n+\t\te.b.Run.Event(map[string]any{\"event\": \"review_repair\", \"review\": e.b.Review, \"repair\": repairDecision(\"automatic\", reason), \"next_owner\": \"review\", \"evidence\": nil})\n \t}\n \treturn e.b.Track()\n }\n"
+        }
+      }
+    },
+    {
+      "name": "review limit is treated as a changes submission",
+      "scenario": "Exhausted repair names the terminal failed check",
+      "step": "Then build-terminal-repair-disposition: the stop records the repair limit and the final failed check instead of a submitted changes verdict",
+      "files": {
+        "build/terminal_stop.go": {
+          "patch": "--- a/build/terminal_stop.go\n+++ b/build/terminal_stop.go\n@@ -81,7 +81,7 @@\n \t\tcase \"review_blocked\":\n \t\t\tif sess, err := review.DecodeSession(c.Review); err == nil && c.Stage == StageReviewVerify && sess.SyntheticBlock {\n \t\t\t\tphase, evidence = \"verification\", b.failedCheck(c.Pass)\n-\t\t\t\trepair = repairDecision(\"handed_off\", \"repair_limit_reached\")\n+\t\t\t\trepair = repairDecision(\"handed_off\", \"valid_blocking_verdict\")\n \t\t\t} else if b.terminalReviewReceipt != nil && b.LastReview != nil && b.LastReview.N == b.Review && b.LastReview.Verdict == \"changes\" {\n \t\t\t\tphase, evidence = \"review\", b.terminalReviewReceipt\n \t\t\t\trepair = repairDecision(\"handed_off\", \"valid_blocking_verdict\")\n"
+        }
+      }
+    },
+    {
+      "name": "rejected submission event is suppressed",
+      "scenario": "A rejected submission is not a terminal stop",
+      "step": "Then build-terminal-repair-disposition: the rejection remains separate from approval and does not become an automatic repair or a stop",
+      "files": {
+        "build/host.go": {
+          "patch": "--- a/build/host.go\n+++ b/build/host.go\n@@ -195,7 +195,7 @@\n \t}\n \te.b.s.Progress(line)\n }\n-func (e reviewEnv) Event(event map[string]any) { e.b.Run.Event(event) }\n+func (e reviewEnv) Event(event map[string]any) { if event[\"why\"] == \"rejected_verdict\" { return }; e.b.Run.Event(event) }\n func (e reviewEnv) Write(name string, data any) error {\n \tdata = e.b.annotateReview(name, data)\n \tif err := e.b.Run.Write(name, data); err != nil {\n"
+        }
+      }
+    },
+    {
+      "name": "missing receipt is filled in",
+      "scenario": "No valid verdict supplies no Review receipt",
+      "step": "Then build-terminal-repair-disposition: the stop records the review-only checkpoint but leaves the receipt unknown",
+      "files": {
+        "build/terminal_stop.go": {
+          "patch": "--- a/build/terminal_stop.go\n+++ b/build/terminal_stop.go\n@@ -88,7 +88,7 @@\n \t\t\t}\n \t\tcase \"review_invalid\":\n \t\t\tif c.Stage == StageReviewOnly && supported {\n-\t\t\t\tphase, evidence = \"review\", nil\n+\t\t\t\tphase, evidence = \"review\", map[string]any{\"kind\":\"review_receipt\", \"run_id\":b.Run.ID, \"review\":b.Review}\n \t\t\t\trepair = repairDecision(\"handed_off\", \"no_valid_verdict\")\n \t\t\t}\n \t\t}\n"
+        }
+      }
+    }
+  ]
+}

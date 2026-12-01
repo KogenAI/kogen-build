@@ -3,6 +3,8 @@ package build
 import (
 	"fmt"
 	"path/filepath"
+	"regexp"
+	"slices"
 	"strings"
 
 	"github.com/KogenAI/kogen-executor/agent"
@@ -140,7 +142,8 @@ func (b *Attempt) details(reason string, report bool, providerFailure map[string
 		b.putSpend()
 		b.s.Puts("  run log: " + b.Run.LogPath)
 	}
-	outcome := map[string]any{"event": "outcome", "outcome": reason}
+	stop := b.terminalStop()
+	outcome := map[string]any{"event": "outcome", "outcome": reason, "terminal_stop": stop}
 	if providerFailure != nil {
 		outcome["provider_failure"] = providerFailure
 	}
@@ -149,7 +152,7 @@ func (b *Attempt) details(reason string, report bool, providerFailure map[string
 		outcome["baseline_check"] = b.baselineStop
 	}
 	b.Run.Event(outcome)
-	extra := map[string]any{"edited": core.NonNil(edited), "still_failing": still}
+	extra := map[string]any{"edited": core.NonNil(edited), "still_failing": still, "terminal_stop": stop}
 	if b.Blocker != nil {
 		extra["blocker"] = b.Blocker
 	}
@@ -187,4 +190,81 @@ func (b *Attempt) details(reason string, report bool, providerFailure map[string
 	}
 	b.s.Puts("  kogen intent inspect " + b.Run.ID + " --project " + shellQuote(b.Root))
 	return nil
+}
+
+// failureReference describes only a check actually recorded on this pass.
+func (b *Attempt) failureReference(p *verify.Pass) any {
+	if p == nil || p.N <= 0 || p.Tree == "" {
+		return nil
+	}
+	for _, name := range p.Failing {
+		if !regexp.MustCompile(`^[A-Za-z0-9_][A-Za-z0-9_.-]*$`).MatchString(name) || slices.Contains(p.NotRun, name) {
+			continue
+		}
+		var status any
+		if name == "acceptance" && p.Acceptance != nil {
+			status = p.Acceptance.Status
+		}
+		for _, c := range slices.Concat(p.Setup, p.Checks) {
+			if c.Name == name {
+				status = c.Status
+				break
+			}
+		}
+		return map[string]any{"kind": "verification_failure", "run_id": b.Run.ID, "pass": p.N, "tree": p.Tree, "check": name, "status": status}
+	}
+	return nil
+}
+
+func (b *Attempt) terminalStop() map[string]any {
+	var phase, reason, repair, checkpoint, owner, evidence any
+	if b.facts != nil {
+		if p, ok := b.facts.record["phase"].(string); ok {
+			switch p {
+			case "building":
+				phase = "build"
+			case "reviewing":
+				phase = "review"
+			case "verifying":
+				phase = "verification"
+			case "committing":
+				phase = "commit"
+			default:
+				if p != "" {
+					phase = p
+				}
+			}
+		}
+		if e := b.facts.failure; e != nil {
+			reason = map[string]any{"category": e.Class, "kind": e.Reason}
+		}
+	}
+	if b.Continuation.Stage != "" {
+		checkpoint = map[string]any{"run_id": b.Run.ID, "stage": b.Continuation.Stage}
+		switch b.Continuation.Stage {
+		case StageBuilder, StageBuilderVerify, StageUsageLimit:
+			owner = "build"
+		case StageReview, StageReviewVerify, StageReviewRetry, StageReviewOnly:
+			owner = "review"
+		}
+	}
+	if e := b.facts.failure; e != nil && e.Class == "candidate" {
+		switch {
+		case e.Reason == "review_invalid" && b.Continuation.Stage == StageReviewOnly:
+			phase = "review"
+			repair = map[string]any{"disposition": "handed_off", "reason": "no_valid_verdict"}
+			owner = "review"
+		case e.Reason == "review_blocked" && b.Continuation.Stage == StageReviewVerify && b.reviewDecision == "repair_limit_reached":
+			phase = "verification"
+			repair = map[string]any{"disposition": "handed_off", "reason": "repair_limit_reached"}
+			owner = "review"
+			evidence = b.reviewEvidence
+		case e.Reason == "review_blocked" && b.Continuation.Stage == StageReviewVerify && b.reviewDecision == "valid_blocking_verdict":
+			phase = "review"
+			repair = map[string]any{"disposition": "handed_off", "reason": "valid_blocking_verdict"}
+			owner = "review"
+			evidence = b.reviewReceipt
+		}
+	}
+	return map[string]any{"phase": phase, "reason": reason, "repair": repair, "resume_checkpoint": checkpoint, "next_owner": owner, "evidence": evidence}
 }

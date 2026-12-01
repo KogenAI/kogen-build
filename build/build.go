@@ -43,6 +43,9 @@ type ResumeInput struct {
 // exported methods are what an independent review needs (see Reviewer).
 type Attempt struct {
 	State
+	reviewReceipt  map[string]any
+	reviewDecision string
+	reviewEvidence any
 
 	s               *sys.Session
 	blockerNote     string // invalid external blocker claim to prefix the next feedback

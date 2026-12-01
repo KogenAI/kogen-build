@@ -102,6 +102,12 @@ func TestACommitHookThatRejectsLeavesEditsAndRestoresTheStagedIntentIndex(t *tes
 	}
 	res := e.result(e.onlyRun())
 	eq(t, "outcome", res["outcome"], any("commit_failed"))
+	stop := res["terminal_stop"].(map[string]any)
+	eq(t, "stop phase", stop["phase"], any("commit"))
+	eq(t, "stop reason", stop["reason"], any(map[string]any{"category": "environment", "kind": "commit_failed"}))
+	eq(t, "no invented repair", stop["repair"], nil)
+	eq(t, "no invented evidence", stop["evidence"], nil)
+	eq(t, "outcome stop", eventsNamed(e.events(e.onlyRun()), "outcome")[0]["terminal_stop"], any(stop))
 	// A definite failure with HEAD unchanged is resumable (it commits only).
 	facts := e.jsonFile(filepath.Join(e.root, ".kogen/local/facts", e.onlyRun()+".json"))
 	eq(t, "resume_status", facts["resume_status"], any("potentially_available"))

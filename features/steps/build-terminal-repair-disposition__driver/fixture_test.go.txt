@@ -1,0 +1,81 @@
+package build
+
+import (
+	"crypto/sha256"
+	"encoding/json"
+	"fmt"
+	"os"
+	"testing"
+
+	"github.com/KogenAI/kogen-coordinator/project"
+)
+
+func TestTerminalDispositionAcceptance(t *testing.T) {
+	mode := os.Getenv("TERMINAL_DISPOSITION_CASE")
+	e := newEnv(t, func(c *project.Config) {
+		c.Checks = []project.Check{{Name: "tidy", Run: "! grep -qx broken app.txt"}}
+	})
+	e.approve()
+	f := e.prov
+	f.then(landScript(f)...)
+	approve := map[string]any{"verdict": "approve", "findings": []any{}}
+	bad := finding("blocking", "An approval cannot contain a blocker")
+	edit := func(content string) handler {
+		return f.calls(append(writeApp(content), "submit_review", approve)...)
+	}
+	switch mode {
+	case "blocking":
+		f.then(submit(f, "changes", finding("blocking", "app.txt is wrong")))
+	case "repair":
+		f.then(edit("broken\n"), edit("reviewer repaired\n"))
+	case "limit":
+		f.then(edit("broken\n"), submit(f, "approve"), submit(f, "approve"))
+	case "rejected":
+		f.then(submit(f, "approve", bad), submit(f, "approve"))
+	case "invalid":
+		for range 4 {
+			f.then(submit(f, "approve", bad))
+		}
+	default:
+		t.Fatalf("TestTerminalDispositionAcceptance: unknown case %q", mode)
+	}
+	start := e.head()
+	a := e.reviewed()
+	if a.err != nil {
+		t.Fatalf("TestTerminalDispositionAcceptance: unexpected error: %v\n%s", a.err, a.shown())
+	}
+	id := e.onlyRun()
+	result := e.result(id)
+	cont, _ := sessionOfRun(t, e, id)
+	var receipt any
+	if raw, err := os.ReadFile(e.runPath(id, "review-1.json")); err == nil {
+		var r map[string]any
+		if err := json.Unmarshal(raw, &r); err != nil {
+			t.Fatalf("TestTerminalDispositionAcceptance: unreadable receipt: %v", err)
+		}
+		receipt = map[string]any{"sha256": fmt.Sprintf("%x", sha256.Sum256(raw)), "verdict": r["verdict"]}
+	} else if !os.IsNotExist(err) {
+		t.Fatalf("TestTerminalDispositionAcceptance: read receipt: %v", err)
+	}
+	facts := e.jsonFile(e.root + "/.kogen/local/facts/" + id + ".json")
+	events := []map[string]any{}
+	for _, ev := range e.events(id) {
+		switch ev["event"] {
+		case "outcome", "phase_duration", "pass", "review_repair", "review", "review_allowance":
+			events = append(events, ev)
+		}
+	}
+	observation := map[string]any{
+		"run": id, "exit": a.exit, "requests": f.count(), "review_requests": len(f.reviewRequests()),
+		"commits": e.commitsSince(start), "app": e.read("app.txt"), "receipt": receipt,
+		"result": result, "events": events, "checkpoint_stage": cont["stage"],
+		"facts": map[string]any{"verification": facts["verification"], "phase": facts["phase"], "reason": facts["reason"]},
+	}
+	b, err := json.Marshal(observation)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(os.Getenv("TERMINAL_DISPOSITION_RESULT"), b, 0o600); err != nil {
+		t.Fatal(err)
+	}
+}

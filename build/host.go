@@ -2,6 +2,10 @@ package build
 
 import (
 	"context"
+	"crypto/sha256"
+	"fmt"
+	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 
@@ -173,6 +177,18 @@ func (e reviewEnv) Reviewed(record ReviewRecord) error {
 }
 func (e reviewEnv) Repaired() error {
 	e.b.Repairs++
+	if e.b.Continuation.Stage == StageReviewVerify {
+		e.b.reviewDecision = "repair_limit_reached"
+		e.b.reviewEvidence = e.b.failureReference(e.b.LastPass)
+	} else if e.b.Continuation.Stage == StageReview {
+		reason := "changed_tree_needs_review"
+		var evidence any
+		if e.b.LastPass != nil && !e.b.LastPass.Green {
+			reason = "failed_verification"
+			evidence = e.b.failureReference(e.b.LastPass)
+		}
+		e.b.Run.Event(map[string]any{"event": "review_repair", "review": e.b.Review, "repair": map[string]any{"disposition": "automatic", "reason": reason}, "next_owner": "review", "evidence": evidence})
+	}
 	return e.b.Track()
 }
 func (e reviewEnv) Executor(x *ExecutorState) { e.b.ReviewExecutor = x }
@@ -184,8 +200,27 @@ func (e reviewEnv) Progress(line string) {
 	}
 	e.b.s.Progress(line)
 }
-func (e reviewEnv) Event(event map[string]any) { e.b.Run.Event(event) }
+func (e reviewEnv) Event(event map[string]any) {
+	if event["event"] == "review" {
+		if event["verdict"] == "changes" {
+			e.b.reviewDecision = "valid_blocking_verdict"
+		} else {
+			e.b.reviewDecision = ""
+		}
+	}
+	e.b.Run.Event(event)
+}
 func (e reviewEnv) Write(name string, data any) error {
-	return e.b.Run.Write(name, e.b.annotateReview(name, data))
+	if err := e.b.Run.Write(name, e.b.annotateReview(name, data)); err != nil {
+		return err
+	}
+	if name == fmt.Sprintf("review-%d.json", e.b.Review) && e.b.Review > 0 {
+		e.b.reviewReceipt = nil
+		if raw, err := os.ReadFile(filepath.Join(e.b.Run.Dir, name)); err == nil {
+			digest := sha256.Sum256(raw)
+			e.b.reviewReceipt = map[string]any{"kind": "review_receipt", "run_id": e.b.Run.ID, "review": e.b.Review, "sha256": fmt.Sprintf("%x", digest)}
+		}
+	}
+	return nil
 }
 func (e reviewEnv) Err() error { return e.b.s.Err() }
