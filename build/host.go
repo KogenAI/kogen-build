@@ -105,9 +105,10 @@ func (b *Attempt) reviewSubject(pass verify.Pass) review.Input {
 	if b.intent != nil {
 		text = b.intent.Text
 	}
-	commands := review.Commands{Fix: b.Config.Fix, Checks: b.Config.Checks}
-	if b.Config.Acceptance != nil {
-		commands.Acceptance = b.Config.Acceptance.Run
+	cfg := b.verificationConfig()
+	commands := review.Commands{Fix: b.Config.Fix, Checks: cfg.Checks}
+	if cfg.Acceptance != nil {
+		commands.Acceptance = cfg.Acceptance.Run
 	}
 	return review.Input{
 		Candidate: review.Candidate{Root: b.Root, Repo: b.repo, Start: b.Start, Tree: pass.Tree, Protected: b.Baseline, Excluded: b.Excluded, Builder: builder},

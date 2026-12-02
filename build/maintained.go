@@ -64,6 +64,11 @@ func (b *Attempt) promoteModel() error {
 	}
 	sum := sha256.Sum256(data)
 	digest, ok := b.BaselineDigests[m.Path]
+	if b.protected != nil {
+		if after, replaced := b.protected.replacements[m.Path]; replaced {
+			digest, ok = sha(after), true
+		}
+	}
 	if !ok || len(data) == 0 || digest != hex.EncodeToString(sum[:]) {
 		return refuse(fmt.Errorf("approved model source is missing, empty or changed"))
 	}

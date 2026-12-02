@@ -110,7 +110,7 @@ func expectedScenarios(s *State) ([]project.Scenario, bool) {
 // stateComplete is whether a recorded green pass proves every required gate (VER-7).
 func stateComplete(s *State, p *verify.Pass, model *project.ModelSpec) bool {
 	expected, ok := expectedScenarios(s)
-	return ok && p.Complete(s.Config, expected, model)
+	return ok && p.Complete(s.verificationConfig(), expected, model)
 }
 
 // validCheckpointState is the structural check of a decoded state against its checkpoint envelope.

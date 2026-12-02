@@ -77,7 +77,8 @@ type Attempt struct {
 	// approved holds the approved bytes of every baseline file for the one restore of an
 	// attempt (BaselineRestored); it is not persisted. Whether the restore was used is
 	// State.RestoreUsed, which is.
-	approved map[string]approvedFile
+	approved  map[string]approvedFile
+	protected *protectedAuthority
 	// studio is the snapshot a fresh Build loaded, or a resumed Build recovered from the cache
 	// that matches its State.StudioRules receipt (nil when the project is not configured).
 	studio *studioSnapshot
@@ -379,6 +380,9 @@ func checked(ctx context.Context, s *sys.Session, in Input, repo *git.Repo, cfg 
 	if studio != nil {
 		b.StudioRules = studio.receipt
 	}
+	if err := b.captureProtectedOrigin(approval); err != nil {
+		return protectedRefusal(err)
+	}
 	b.captureApproved()
 	*out = b
 	run.Event(map[string]any{"event": "start", "slug": slug, "start_head": start, "approved": approval.SHA256})
@@ -501,6 +505,12 @@ func (b *Attempt) BaselineIntact() error {
 	if err := project.ValidateSource(b.SourceProvenance); err != nil {
 		return err
 	}
+	if b.protected != nil {
+		if err := b.protectedIntact(b.ProtectedTransition.Result != nil); err != nil {
+			return protectedRefusal(err)
+		}
+		return nil
+	}
 	all, _, _, err := b.baselineDiff()
 	if err != nil {
 		return err
@@ -580,7 +590,7 @@ func (b *Attempt) captureApproved() {
 // the approved bytes are unknown it does nothing (returns ""), and BaselineIntact then
 // refuses as it always has.
 func (b *Attempt) BaselineRestored() (string, error) {
-	if b.RestoreUsed || b.approved == nil {
+	if b.protected != nil || b.RestoreUsed || b.approved == nil {
 		return "", nil
 	}
 	_, changed, added, err := b.baselineDiff()
@@ -767,6 +777,16 @@ func (b *Attempt) Request(ctx context.Context, sp RequestSpec) (*provider.Respon
 // in this Build, recorded in the run log and as b.LastPass. The fixers belong to the end of a
 // builder round, not to a pass.
 func (b *Attempt) Verify(ctx context.Context) (verify.Pass, error) {
+	if b.protected != nil {
+		cfg, err := b.resultingConfig()
+		if err != nil {
+			return verify.Pass{}, err
+		}
+		b.ProtectedTransition.Result = cfg
+		if err := b.BaselineIntact(); err != nil {
+			return verify.Pass{}, err
+		}
+	}
 	if err := b.promoteModel(); err != nil {
 		return verify.Pass{}, err
 	}
@@ -783,7 +803,23 @@ func (b *Attempt) Verify(ctx context.Context) (verify.Pass, error) {
 	}
 	in := b.verifyInput(b.Pass)
 	in.MaintainedModels = models
-	pass, err := b.verifyReusing(ctx, in)
+	var pass verify.Pass
+	if b.protected != nil {
+		exactTree, err := snapshotTree(b.repo, b.Start, b.Excluded)
+		if err != nil {
+			return verify.Pass{}, err
+		}
+		if err := b.protectedTree(exactTree); err != nil {
+			return verify.Pass{}, protectedRefusal(err)
+		}
+		in.Config = b.verificationConfig()
+		pass, err = b.verifyProgress(ctx, in)
+		if err == nil && pass.Tree != exactTree {
+			return verify.Pass{}, protectedRefusal(fmt.Errorf("candidate changed before verification"))
+		}
+	} else {
+		pass, err = b.verifyReusing(ctx, in)
+	}
 	if err != nil {
 		return verify.Pass{}, err
 	}
@@ -802,8 +838,8 @@ func (b *Attempt) verifyInput(n int) verify.Input {
 // tool the owner calls when done ("finish", "submit_review").
 func (b *Attempt) PassFeedback(pass verify.Pass, completion string) string {
 	acceptance := ""
-	if b.Config.Acceptance != nil {
-		acceptance = b.Config.Acceptance.Run
+	if cfg := b.verificationConfig(); cfg.Acceptance != nil {
+		acceptance = cfg.Acceptance.Run
 	}
 	return pass.Feedback(acceptance, completion)
 }

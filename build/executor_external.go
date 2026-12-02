@@ -99,7 +99,7 @@ func (b *Attempt) task(brief executor.Brief) (executor.Task, error) {
 		return executor.Task{}, err
 	}
 	t := executor.Task{
-		Role: executor.RoleBuild, Root: b.Root, Brief: brief, Protected: b.Baseline, Excluded: b.Excluded,
+		Role: executor.RoleBuild, Root: b.Root, Brief: brief, Protected: b.builderProtected(), Excluded: b.Excluded,
 		Model: role.Model, Effort: role.Effort, Approval: core.HashHex(approval), StartTree: b.Start, RunID: b.Run.ID,
 		Home: b.s.Getenv("HOME"), Schema: json.RawMessage(SubmissionSchema),
 	}

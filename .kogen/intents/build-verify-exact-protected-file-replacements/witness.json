@@ -1,0 +1,177 @@
+[
+  {
+    "blob": "ef4f1c413da3181c1801b069cf1ad697431400af",
+    "case": "exact",
+    "checks": [
+      {
+        "name": "policy",
+        "command": "git hash-object .kogen/project.yaml && cat app.txt",
+        "status": 0,
+        "output": "ef4f1c413da3181c1801b069cf1ad697431400af\ncandidate\n"
+      },
+      {
+        "name": "result",
+        "command": "git hash-object .kogen/project.yaml >> '/home/lanes/work.noindex/kogen-build-source-loop-20261201/work/tmp/kogen-probe-tmp-2317787949/TestProtectedTransitionEvidence729043137/001/executed' && cat app.txt >> '/home/lanes/work.noindex/kogen-build-source-loop-20261201/work/tmp/kogen-probe-tmp-2317787949/TestProtectedTransitionEvidence729043137/001/executed' && echo checked && exit 0",
+        "status": 0,
+        "output": "checked\n"
+      }
+    ],
+    "commands": [
+      "git hash-object .kogen/project.yaml && cat app.txt",
+      "git hash-object .kogen/project.yaml >> '/home/lanes/work.noindex/kogen-build-source-loop-20261201/work/tmp/kogen-probe-tmp-2317787949/TestProtectedTransitionEvidence729043137/001/executed' && cat app.txt >> '/home/lanes/work.noindex/kogen-build-source-loop-20261201/work/tmp/kogen-probe-tmp-2317787949/TestProtectedTransitionEvidence729043137/001/executed' && echo checked && exit 0"
+    ],
+    "commitAttempt": true,
+    "diagnostic": "building fixture\nlanded fixture 93d243a1 (Build 6275d323)\n  checks: acceptance 2/2, model not applicable, policy passed, result passed\n  checks, before the Build \u2192 after (verification pass 1):\n    1. policy: passed \u2192 passed\n    2. result: not run \u2192 passed\n  review: approved\n  repairs: 0 \u00b7 tokens: 4 \u00b7 time: 0s\n",
+    "exact": true,
+    "exit": 0,
+    "guard": true,
+    "landed": true,
+    "passTree": "9df143f4e66a2233b151bb80f100d24fda98883f",
+    "review": {
+      "attempts": [
+        {
+          "findings": [],
+          "pass": 1,
+          "tree": "9df143f4e66a2233b151bb80f100d24fda98883f",
+          "verdict": "approve"
+        }
+      ],
+      "effort": "medium",
+      "findings": [],
+      "model": "gpt-6.1-terra",
+      "requirements": [],
+      "tree": "9df143f4e66a2233b151bb80f100d24fda98883f",
+      "usage": {
+        "cached": 0,
+        "input": 1,
+        "output": 1,
+        "reasoning": 0
+      },
+      "verdict": "approve"
+    },
+    "reviewed": true,
+    "sameMode": true,
+    "sawChecks": true,
+    "sawDiff": true,
+    "trace": "ef4f1c413da3181c1801b069cf1ad697431400af\ncandidate\n",
+    "tree": "9df143f4e66a2233b151bb80f100d24fda98883f"
+  },
+  {
+    "blob": "b3aa585fe233acc35e3c884a3737b92ebedf4620",
+    "case": "red",
+    "checks": [
+      {
+        "name": "policy",
+        "command": "git hash-object .kogen/project.yaml && cat app.txt",
+        "status": 0,
+        "output": "b3aa585fe233acc35e3c884a3737b92ebedf4620\ncandidate\n"
+      },
+      {
+        "name": "result",
+        "command": "git hash-object .kogen/project.yaml >> '/home/lanes/work.noindex/kogen-build-source-loop-20261201/work/tmp/kogen-probe-tmp-2317787949/TestProtectedTransitionEvidence1569240875/001/executed' && cat app.txt >> '/home/lanes/work.noindex/kogen-build-source-loop-20261201/work/tmp/kogen-probe-tmp-2317787949/TestProtectedTransitionEvidence1569240875/001/executed' && echo checked && exit 19",
+        "status": 19,
+        "output": "checked\n"
+      }
+    ],
+    "commands": [
+      "git hash-object .kogen/project.yaml && cat app.txt",
+      "git hash-object .kogen/project.yaml >> '/home/lanes/work.noindex/kogen-build-source-loop-20261201/work/tmp/kogen-probe-tmp-2317787949/TestProtectedTransitionEvidence1569240875/001/executed' && cat app.txt >> '/home/lanes/work.noindex/kogen-build-source-loop-20261201/work/tmp/kogen-probe-tmp-2317787949/TestProtectedTransitionEvidence1569240875/001/executed' && echo checked && exit 19"
+    ],
+    "commitAttempt": false,
+    "diagnostic": "building fixture\nfailed fixture: refused (Build 4243745c)\nprovider/refused: ChatGPT refused the request: 400 scripted provider refusal\n  provider failure: {\"code\":\"invalid_request_error\",\"http_status\":400,\"type\":\"invalid_request_error\"}\n  model gpt-6.1-sol with effort medium was sent to ChatGPT unchanged and not retried; if ChatGPT does not offer them, set another model or effort for this role in .kogen/project.yaml\n  selection experimental: role build, provider chatgpt, configured model gpt-6.1-sol, effort medium; edit .kogen/project.yaml models.build.model / models.build.effort\n  still failing: result\n  checks, before the Build \u2192 after (verification pass 1):\n    1. policy: passed \u2192 passed\n    2. result: not run \u2192 failed (status=19)\n       after output:\n         checked\n  edited: .kogen/project.yaml, app.txt\n  repairs: 1 \u00b7 tokens: 4 \u00b7 time: 0s\n  run log: /home/lanes/work.noindex/kogen-build-source-loop-20261201/work/tmp/kogen-probe-tmp-2317787949/TestProtectedTransitionEvidence1569240875/002/.kogen/local/runs/4243745c/log.jsonl\n  fixture Build 4243745c stopped in building: refused; candidate: /home/lanes/work.noindex/kogen-build-source-loop-20261201/work/tmp/kogen-probe-tmp-2317787949/TestProtectedTransitionEvidence1569240875/002; evidence: /home/lanes/work.noindex/kogen-build-source-loop-20261201/work/tmp/kogen-probe-tmp-2317787949/TestProtectedTransitionEvidence1569240875/002/.kogen/local/runs/4243745c; index: /home/lanes/work.noindex/kogen-build-source-loop-20261201/work/tmp/kogen-probe-tmp-2317787949/TestProtectedTransitionEvidence1569240875/002/.kogen/local/runs/4243745c/index-at-start\n  kogen intent inspect 4243745c --project '/home/lanes/work.noindex/kogen-build-source-loop-20261201/work/tmp/kogen-probe-tmp-2317787949/TestProtectedTransitionEvidence1569240875/002'\n",
+    "exact": false,
+    "exit": 4,
+    "guard": true,
+    "landed": false,
+    "passTree": "ff623ebc7ec52739dd58cdb7e917514b6d455970",
+    "review": {},
+    "reviewed": false,
+    "sameMode": true,
+    "sawChecks": false,
+    "sawDiff": false,
+    "trace": "b3aa585fe233acc35e3c884a3737b92ebedf4620\ncandidate\n",
+    "tree": "1e613c91603a3ddcca4594f463b14f6d3a86bd96"
+  },
+  {
+    "blob": "e055373b4b567556b094dfe2e3153a671b553c55",
+    "case": "no verdict",
+    "checks": [
+      {
+        "name": "policy",
+        "command": "git hash-object .kogen/project.yaml && cat app.txt",
+        "status": 0,
+        "output": "e055373b4b567556b094dfe2e3153a671b553c55\ncandidate\n"
+      },
+      {
+        "name": "result",
+        "command": "git hash-object .kogen/project.yaml >> '/home/lanes/work.noindex/kogen-build-source-loop-20261201/work/tmp/kogen-probe-tmp-2317787949/TestProtectedTransitionEvidence705225143/001/executed' && cat app.txt >> '/home/lanes/work.noindex/kogen-build-source-loop-20261201/work/tmp/kogen-probe-tmp-2317787949/TestProtectedTransitionEvidence705225143/001/executed' && echo checked && exit 0",
+        "status": 0,
+        "output": "checked\n"
+      }
+    ],
+    "commands": [
+      "git hash-object .kogen/project.yaml && cat app.txt",
+      "git hash-object .kogen/project.yaml >> '/home/lanes/work.noindex/kogen-build-source-loop-20261201/work/tmp/kogen-probe-tmp-2317787949/TestProtectedTransitionEvidence705225143/001/executed' && cat app.txt >> '/home/lanes/work.noindex/kogen-build-source-loop-20261201/work/tmp/kogen-probe-tmp-2317787949/TestProtectedTransitionEvidence705225143/001/executed' && echo checked && exit 0"
+    ],
+    "commitAttempt": false,
+    "diagnostic": "building fixture\nfailed fixture: refused (Build 78bcef68)\nprovider/refused: ChatGPT refused the request: 400 scripted provider refusal\n  provider failure: {\"code\":\"invalid_request_error\",\"http_status\":400,\"type\":\"invalid_request_error\"}\n  model gpt-6.1-terra with effort medium was sent to ChatGPT unchanged and not retried; if ChatGPT does not offer them, set another model or effort for this role in .kogen/project.yaml\n  selection experimental: role review, provider chatgpt, configured model gpt-6.1-terra, effort medium; edit .kogen/project.yaml models.review.model / models.review.effort\n  checks, before the Build \u2192 after (verification pass 1):\n    1. policy: passed \u2192 passed\n    2. result: not run \u2192 passed\n  edited: .kogen/project.yaml, app.txt\n  repairs: 0 \u00b7 tokens: 2 \u00b7 time: 0s\n  run log: /home/lanes/work.noindex/kogen-build-source-loop-20261201/work/tmp/kogen-probe-tmp-2317787949/TestProtectedTransitionEvidence705225143/002/.kogen/local/runs/78bcef68/log.jsonl\n  fixture Build 78bcef68 stopped in reviewing: refused; candidate: /home/lanes/work.noindex/kogen-build-source-loop-20261201/work/tmp/kogen-probe-tmp-2317787949/TestProtectedTransitionEvidence705225143/002; evidence: /home/lanes/work.noindex/kogen-build-source-loop-20261201/work/tmp/kogen-probe-tmp-2317787949/TestProtectedTransitionEvidence705225143/002/.kogen/local/runs/78bcef68; index: /home/lanes/work.noindex/kogen-build-source-loop-20261201/work/tmp/kogen-probe-tmp-2317787949/TestProtectedTransitionEvidence705225143/002/.kogen/local/runs/78bcef68/index-at-start\n  kogen intent inspect 78bcef68 --project '/home/lanes/work.noindex/kogen-build-source-loop-20261201/work/tmp/kogen-probe-tmp-2317787949/TestProtectedTransitionEvidence705225143/002'\n",
+    "exact": false,
+    "exit": 4,
+    "guard": true,
+    "landed": false,
+    "passTree": "d0ab3c267316946be42e7b765c52ef8a3c72e172",
+    "review": {},
+    "reviewed": true,
+    "sameMode": true,
+    "sawChecks": true,
+    "sawDiff": true,
+    "trace": "e055373b4b567556b094dfe2e3153a671b553c55\ncandidate\n",
+    "tree": "75607d8eb602c11dddd10daedf3c1252a3877a9b"
+  },
+  {
+    "blob": "4e38292269c9ac6a4824d516c774d0fcbfddaaab",
+    "case": "other guard",
+    "checks": [],
+    "commands": [
+      "git hash-object .kogen/project.yaml && cat app.txt",
+      "git hash-object .kogen/project.yaml >> '/home/lanes/work.noindex/kogen-build-source-loop-20261201/work/tmp/kogen-probe-tmp-2317787949/TestProtectedTransitionEvidence1424777700/001/executed' && cat app.txt >> '/home/lanes/work.noindex/kogen-build-source-loop-20261201/work/tmp/kogen-probe-tmp-2317787949/TestProtectedTransitionEvidence1424777700/001/executed' && echo checked && exit 0"
+    ],
+    "commitAttempt": false,
+    "diagnostic": "building fixture\nfailed fixture: baseline_changed (Build 8fce3ce2)\ncandidate/baseline_changed: the Build changed acceptance files: README.md; nothing was committed; review the files, then approve again or discard the edits\n  checks, before the Build \u2192 after (no verification pass):\n    1. policy: passed \u2192 not run\n    2. result: not run \u2192 not run\n  edited: .kogen/project.yaml, README.md, app.txt\n  repairs: 0 \u00b7 tokens: 2 \u00b7 time: 0s\n  run log: /home/lanes/work.noindex/kogen-build-source-loop-20261201/work/tmp/kogen-probe-tmp-2317787949/TestProtectedTransitionEvidence1424777700/002/.kogen/local/runs/8fce3ce2/log.jsonl\n  fixture Build 8fce3ce2 stopped in building: baseline_changed; candidate: /home/lanes/work.noindex/kogen-build-source-loop-20261201/work/tmp/kogen-probe-tmp-2317787949/TestProtectedTransitionEvidence1424777700/002; evidence: /home/lanes/work.noindex/kogen-build-source-loop-20261201/work/tmp/kogen-probe-tmp-2317787949/TestProtectedTransitionEvidence1424777700/002/.kogen/local/runs/8fce3ce2; index: /home/lanes/work.noindex/kogen-build-source-loop-20261201/work/tmp/kogen-probe-tmp-2317787949/TestProtectedTransitionEvidence1424777700/002/.kogen/local/runs/8fce3ce2/index-at-start\n  kogen intent inspect 8fce3ce2 --project '/home/lanes/work.noindex/kogen-build-source-loop-20261201/work/tmp/kogen-probe-tmp-2317787949/TestProtectedTransitionEvidence1424777700/002'\n",
+    "exact": false,
+    "exit": 1,
+    "guard": true,
+    "landed": false,
+    "passTree": "df473c25ac8220bcd8de78504d3bd9ef78bfc89b",
+    "review": {},
+    "reviewed": false,
+    "sameMode": true,
+    "sawChecks": false,
+    "sawDiff": false,
+    "trace": "",
+    "tree": "6870137435c49a8c3a5b10e52abb705b4b72cfab"
+  },
+  {
+    "blob": "b6765553110a18f9e35e88a79cd5b06a26aef013",
+    "case": "unmarked",
+    "checks": [],
+    "commands": [
+      "git hash-object .kogen/project.yaml && cat app.txt",
+      "git hash-object .kogen/project.yaml >> '/home/lanes/work.noindex/kogen-build-source-loop-20261201/work/tmp/kogen-probe-tmp-2317787949/TestProtectedTransitionEvidence3603535307/001/executed' && cat app.txt >> '/home/lanes/work.noindex/kogen-build-source-loop-20261201/work/tmp/kogen-probe-tmp-2317787949/TestProtectedTransitionEvidence3603535307/001/executed' && echo checked && exit 0"
+    ],
+    "commitAttempt": false,
+    "diagnostic": "building fixture\nfailed fixture: baseline_changed (Build 2920d42a)\ncandidate/baseline_changed: the Build changed acceptance files: .kogen/project.yaml; nothing was committed; review the files, then approve again or discard the edits\n  checks, before the Build \u2192 after (no verification pass):\n    1. policy: passed \u2192 not run\n  edited: .kogen/project.yaml, app.txt\n  repairs: 0 \u00b7 tokens: 2 \u00b7 time: 0s\n  run log: /home/lanes/work.noindex/kogen-build-source-loop-20261201/work/tmp/kogen-probe-tmp-2317787949/TestProtectedTransitionEvidence3603535307/002/.kogen/local/runs/2920d42a/log.jsonl\n  fixture Build 2920d42a stopped in building: baseline_changed; candidate: /home/lanes/work.noindex/kogen-build-source-loop-20261201/work/tmp/kogen-probe-tmp-2317787949/TestProtectedTransitionEvidence3603535307/002; evidence: /home/lanes/work.noindex/kogen-build-source-loop-20261201/work/tmp/kogen-probe-tmp-2317787949/TestProtectedTransitionEvidence3603535307/002/.kogen/local/runs/2920d42a; index: /home/lanes/work.noindex/kogen-build-source-loop-20261201/work/tmp/kogen-probe-tmp-2317787949/TestProtectedTransitionEvidence3603535307/002/.kogen/local/runs/2920d42a/index-at-start\n  kogen intent inspect 2920d42a --project '/home/lanes/work.noindex/kogen-build-source-loop-20261201/work/tmp/kogen-probe-tmp-2317787949/TestProtectedTransitionEvidence3603535307/002'\n",
+    "exact": false,
+    "exit": 1,
+    "guard": true,
+    "landed": false,
+    "passTree": "795976d9c9e2ba963619ae6a0a3d5249a3fcd93e",
+    "review": {},
+    "reviewed": false,
+    "sameMode": true,
+    "sawChecks": false,
+    "sawDiff": false,
+    "trace": "",
+    "tree": "6d630fc77771b0cb749832f276971a43c9a762fd"
+  }
+]

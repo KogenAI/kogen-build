@@ -118,8 +118,8 @@ func (b *Attempt) continuationObligations() ([]string, []string) {
 	// Match the native ledger without decideReuse's run events or reordering.
 	tree, err := snapshotTreeEnv(b.repo, b.Start, b.Excluded, b.observationEnv)
 	toolchain := toolchainIdentity(b.commandEnv())
-	for _, c := range b.Config.Checks {
-		if err == nil {
+	for _, c := range b.verificationConfig().Checks {
+		if err == nil && b.protected == nil {
 			if _, ok := b.ledgerFind(c, tree, checkEnvironment(toolchain, c)); ok {
 				continue
 			}

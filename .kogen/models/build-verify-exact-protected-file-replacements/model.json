@@ -1,0 +1,10 @@
+{
+  "None": false,
+  "Path": ".kogen/models/build-verify-exact-protected-file-replacements/model.qnt",
+  "Invariants": [
+    "ExactLanding"
+  ],
+  "Seed": "7",
+  "Samples": "100",
+  "Steps": "12"
+}

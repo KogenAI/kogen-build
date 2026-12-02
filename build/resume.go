@@ -228,30 +228,59 @@ func resumePreflight(ctx context.Context, s *sys.Session, in ResumeInput, repo *
 	if derr != nil || !bytes.Equal(approval, saved) {
 		return refuse(id, "approval changed", "")
 	}
-	for _, p := range b.Baseline {
-		if fileDigest(root, p) != b.BaselineDigests[p] {
-			return refuse(id, "baseline changed: "+p, "")
+	marked, err := project.ReadApproval(root, b.Slug)
+	if err != nil || marked == nil {
+		return refuse(id, "approval cannot be read", "")
+	}
+	if err := b.loadProtectedAuthority(marked); err != nil {
+		return refuse(id, err.Error(), "")
+	}
+	if b.protected != nil {
+		if evidence.correction {
+			return refuse(id, "a marked protected replacement requires ordinary Build custody", "")
 		}
+		if err := b.BaselineIntact(); err != nil {
+			return refuse(id, err.Error(), "")
+		}
+		if b.ProtectedTransition.Result != nil {
+			cfg, err := b.resultingConfig()
+			if err != nil {
+				return refuse(id, err.Error(), "")
+			}
+			if !sameConfig(cfg, b.verificationConfig()) {
+				return refuse(id, "resulting verification configuration changed", "")
+			}
+		}
+	} else {
+		for _, p := range b.Baseline {
+			if fileDigest(root, p) != b.BaselineDigests[p] {
+				return refuse(id, "baseline changed: "+p, "")
+			}
+		}
+		cfg, err := project.LoadConfig(root)
+		if err != nil {
+			return err
+		}
+		baseline, err := project.Baseline(root, b.Slug, b.Config)
+		if err != nil {
+			return err
+		}
+		if !sameConfig(cfg, b.Config) || !slices.Equal(baseline, b.Baseline) {
+			return refuse(id, "baseline/configuration changed", "")
+		}
+		b.captureApproved()
 	}
-	cfg, err := project.LoadConfig(root)
-	if err != nil {
-		return err
-	}
-	baseline, err := project.Baseline(root, b.Slug, b.Config)
-	if err != nil {
-		return err
-	}
-	if !sameConfig(cfg, b.Config) || !slices.Equal(baseline, b.Baseline) {
-		return refuse(id, "baseline/configuration changed", "")
-	}
-	b.captureApproved()
 	// An external review role is served by its own executor on resume too, never natively.
 	if reviewer, err := selectReviewer(in.Deps, b.Config.Models["review"]); err != nil {
 		return err
 	} else if reviewer != nil {
 		b.deps.Reviewer = reviewer
 	}
-	if intent, err := project.ReadIntent(root, b.Slug, nil); err != nil || intent.Text != b.IntentText {
+	intentRoot := root
+	if b.protected != nil {
+		intentRoot = b.protected.root
+	}
+	if intent, err := project.ReadIntent(intentRoot, b.Slug, nil); err != nil || intent.Text != b.IntentText {
 		return refuse(id, "saved Intent differs from exact approved contract", "")
 	}
 	// The user's index must record exactly what it recorded at the checkpoint. A plain `git

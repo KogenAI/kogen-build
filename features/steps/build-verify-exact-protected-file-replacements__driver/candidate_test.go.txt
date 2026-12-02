@@ -1,0 +1,150 @@
+package build
+
+import (
+	"crypto/sha256"
+	"encoding/base64"
+	"encoding/json"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"github.com/KogenAI/kogen-coordinator/project"
+)
+
+// Run in a disposable newEnv repository with the real verification and review route.
+func TestProtectedTransitionEvidence(t *testing.T) {
+	k := os.Getenv("TRANSITION_CASE")
+	must := func(err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	tmp := t.TempDir()
+	path := func(s string) string { return filepath.Join(tmp, s) }
+	const target = ".kogen/project.yaml"
+	const guard = "README.md"
+	fix := ":"
+	switch k {
+	case "omitted":
+		fix = "cp " + shellQuote(path("before")) + " " + target
+	case "substituted":
+		fix = "printf '\\n' >> " + target
+	case "other guard":
+		fix = "printf 'changed\\n' >> README.md"
+	case "mode":
+		fix = "chmod +x " + target
+	case "alias":
+		fix = "rm -f " + target + " && ln -s " + shellQuote(path("after")) + " " + target
+	case "unmarked", "request alone":
+		fix = "cp " + shellQuote(path("after")) + " " + target
+	}
+	e := newEnv(t, func(c *project.Config) {
+		c.Protect = []string{guard}
+		c.Checks = []project.Check{{Name: "policy", Run: "echo old-policy"}}
+		if fix != ":" {
+			c.Fix = []string{"if grep -qx candidate app.txt; then git hash-object .kogen/project.yaml > " + shellQuote(path("pre-fault")) + " && " + fix + "; fi"}
+		}
+	})
+	before := e.read(target)
+	cfg, err := project.LoadConfig(e.root)
+	must(err)
+	origin, err := project.CaptureOrigin(e.root, cfg)
+	must(err)
+	next := *cfg
+	next.Protect = nil
+	status := 0
+	if k == "red" {
+		status = 19
+	}
+	trace := shellQuote(path("executed"))
+	changed := "git hash-object .kogen/project.yaml && cat app.txt"
+	added := fmt.Sprintf("git hash-object .kogen/project.yaml >> %s && cat app.txt >> %s && echo checked && exit %d", trace, trace, status)
+	next.Checks = []project.Check{{Name: "policy", Run: changed}, {Name: "result", Run: added}}
+	after := project.RenderConfig(&next)
+	writeFile(t, path("before"), before, 0644)
+	writeFile(t, path("after"), after, 0644)
+	proposal := project.IntentDir(testSlug) + "/protected-changes.json"
+	enc := func(s string) string { return base64.StdEncoding.EncodeToString([]byte(s)) }
+	side := jsonText([]map[string]string{{"path": target, "before": enc(before), "after": enc(after)}}) + "\n"
+	if k != "request alone" {
+		e.write(proposal, side)
+	}
+	marker := fmt.Sprintf("%x", sha256.Sum256([]byte(side)))
+	if k == "sidecar" {
+		e.write(proposal, side+"\n")
+	}
+	e.approve()
+	must(project.CaptureSource(e.root, testSlug, cfg, project.ShapeSource{Request: "Replace .kogen/project.yaml with the proposed check configuration", Origin: origin}))
+	ref, err := project.BindSource(e.root, testSlug)
+	must(err)
+	approval, err := project.ReadApproval(e.root, testSlug)
+	must(err)
+	approval.SourceProvenance = ref.Map()
+	must(project.WriteApproval(e.root, *approval))
+	// Supply the producer wire record even when testing the pre-upgrade consumer.
+	if k != "unmarked" && k != "request alone" {
+		p := project.ApprovalPath(e.root, testSlug)
+		record := e.jsonFile(p)
+		record["protected_diff_sha256"] = marker
+		writeFile(t, p, jsonText(record)+"\n", 0600)
+	}
+	switch k {
+	case "stale base":
+		e.run("git", "commit", "--allow-empty", "-qm", "advance")
+	case "stale original":
+		e.write(guard, "stale\n")
+	case "stale receipt":
+		writeFile(t, project.SourcePath(e.root, testSlug), "{}\n", 0600)
+	}
+	start := e.head()
+	wantBlob := e.gitOut("hash-object", path("after"))
+	hook := path("commit-attempt")
+	e.hook("pre-commit", "echo committing >> "+shellQuote(hook)+"\n")
+	f := e.prov
+	pairs := writeApp("candidate\n")
+	if k != "unmarked" && k != "request alone" {
+		pairs = append(pairs, "write_file", map[string]any{"path": target, "content": after})
+	}
+	pairs = append(pairs, "finish", map[string]any{"summary": "candidate ready"})
+	f.then(f.calls(pairs...))
+	if k == "no verdict" {
+		f.then(refused())
+	} else {
+		f.then(submit(f, "approve"))
+	}
+	var out Outcome
+	a := e.reviewed(func(in *Input) { in.Outcome = &out })
+	reviews := ""
+	for _, r := range f.reviewRequests() {
+		reviews += requestText(r)
+	}
+	head := e.head()
+	tree := e.gitOut("rev-parse", "HEAD^{tree}")
+	checks := out.Checks
+	id := ""
+	if ids := e.runIDs(); len(ids) == 1 {
+		id = ids[0]
+	}
+	lastPass := map[string]any{}
+	review := map[string]any{}
+	if id != "" {
+		if _, err := os.Stat(e.runPath(id, "checkpoint.json")); err == nil {
+			_, state := e.checkpoint(id)
+			lastPass, _ = state["last_pass"].(map[string]any)
+		}
+		p := e.runPath(id, "review-1.json")
+		if _, err := os.Stat(p); err == nil {
+			review = e.jsonFile(p)
+		}
+	}
+	traceBytes, _ := os.ReadFile(path("executed"))
+	_, hookErr := os.Stat(hook)
+	fault, _ := os.ReadFile(path("pre-fault"))
+	result := map[string]any{"faultOn": strings.TrimSpace(string(fault)), "green": lastPass["green"], "clean": lastPass["clean"], "case": k, "exit": a.exit, "diagnostic": a.shown(), "landed": start != head, "commitAttempt": hookErr == nil, "exact": e.run("git", "show", "HEAD:"+target) == after, "sameMode": strings.Fields(e.gitOut("ls-tree", start, target))[0] == strings.Fields(e.gitOut("ls-tree", head, target))[0], "guard": e.run("git", "show", start+":"+guard) == e.run("git", "show", "HEAD:"+guard), "tree": tree, "passTree": lastPass["tree"], "review": review, "sawDiff": strings.Contains(reviews, "diff --git a/.kogen/project.yaml b/.kogen/project.yaml"), "sawChecks": strings.Contains(reviews, "check result: passed"), "reviewed": reviews != "", "checks": checks, "commands": []string{changed, added}, "blob": wantBlob, "trace": string(traceBytes)}
+	raw, err := json.Marshal(result)
+	must(err)
+	must(os.WriteFile(os.Getenv("TRANSITION_REPORT"), raw, 0600))
+}

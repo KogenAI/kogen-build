@@ -43,6 +43,17 @@ func (b *Attempt) commitApproved(ctx context.Context, ap Approved, restart bool)
 		// Something changed after the reviewed pass: verify and review again.
 		return true, nil
 	}
+	if b.protected != nil {
+		if review.Verdict != "approve" || b.ProtectedTransition.Result == nil || !stateComplete(&b.State, &pass, b.model) {
+			return false, protectedRefusal(fmt.Errorf("final tree lacks complete verification or independent approval"))
+		}
+		if err := b.indexIntact(); err != nil {
+			return false, err
+		}
+		if err := b.protectedTree(tree); err != nil {
+			return false, protectedRefusal(err)
+		}
+	}
 	headTree, err := b.repo.Resolve(b.Start + "^{tree}")
 	if err != nil {
 		return false, err

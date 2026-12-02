@@ -54,8 +54,19 @@ func (b *Attempt) brief() (executor.Brief, error) {
 		acceptanceRun = b.Config.Acceptance.Run
 	}
 	var baseline []string
-	for _, p := range b.Baseline {
+	for _, p := range b.builderProtected() {
 		baseline = append(baseline, "- "+p)
+	}
+	transition := ""
+	if b.protected != nil {
+		paths := make([]string, 0, len(b.protected.replacements))
+		for p := range b.protected.replacements {
+			paths = append(paths, p)
+		}
+		slices.Sort(paths)
+		transition = "# Exact protected replacements\n\n" +
+			"The existing approval authorizes only the whole after bytes in " + project.IntentDir(b.Slug) + "/protected-changes.json for: " + strings.Join(paths, ", ") +
+			". Materialize those files at their exact paths with their original modes. Do not edit the proposal or any other protected file. Build verifies the resulting configuration before independent Review.\n\n"
 	}
 	featurePath := project.FeaturePath(b.Slug)
 	stable := project.SourceMessage(b.SourceProvenance) + "\n\n" +
@@ -74,6 +85,7 @@ func (b *Attempt) brief() (executor.Brief, error) {
 		"acceptance: " + acceptanceRun + " (runs " + featurePath + ")\n\n" +
 		"# Changing existing code and tests\n\n" +
 		reuseExistingTestsNotice + "\n\n" +
+		transition +
 		"# Protected paths\n\n" +
 		protectedIntro + "\n" + strings.Join(baseline, "\n") + "\n\n" +
 		manifestNotice + "\n\n" +
@@ -263,13 +275,29 @@ func validBlocker(args map[string]any, baseline []string) bool {
 // roundEnd runs the fixers once, then passes and reviews until the builder has work again
 // (feedback) or the Build landed.
 func (b *Attempt) roundEnd(ctx context.Context) (feedback string, landed bool, err error) {
-	if err := verify.Fix(ctx, b.s, b.verifyInput(b.Pass)); err != nil {
-		return "", false, err
-	}
 	stage := ""
 	if b.StageProgress != nil && b.StageProgress.Phase == phaseStage {
 		stage = b.StagePlan[len(b.StageProgress.Completed)].ID
 	}
+	in := b.verifyInput(b.Pass)
+	if b.protected != nil && stage == "" {
+		in.Intact = func() error {
+			if err := b.BaselineIntact(); err != nil {
+				return err
+			}
+			if err := b.protectedIntact(true); err != nil {
+				return protectedRefusal(err)
+			}
+			return nil
+		}
+		if err := in.Intact(); err != nil {
+			return "", false, err
+		}
+	}
+	if err := verify.Fix(ctx, b.s, in); err != nil {
+		return "", false, err
+	}
+
 	notice, check, err := b.noEditRound(stage)
 	if err != nil || !check {
 		return notice, false, err

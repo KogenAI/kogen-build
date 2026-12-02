@@ -183,6 +183,21 @@ func (n *nativeSession) Round(ctx context.Context, in executor.Input) (executor.
 				}
 				return loop.Handled{Handled: true, Output: out}, nil
 			}
+			if call.Name == "write_file" && b.protected != nil {
+				path, _ := call.Args()["path"].(string)
+				if after, ok := b.protected.replacements[path]; ok {
+					if content, _ := call.Args()["content"].(string); content != string(after) {
+						return loop.Handled{Handled: true, Output: tools.Output{Text: "refused: replacement must match the exact approved bytes at " + path}}, nil
+					}
+					if err := b.BaselineIntact(); err != nil {
+						return loop.Handled{}, err
+					}
+					writer := *tl
+					writer.Protected = slices.DeleteFunc(slices.Clone(b.Baseline), func(p string) bool { return p == path })
+					out, err := writer.CallContext(ctx, call)
+					return loop.Handled{Handled: true, Output: out}, err
+				}
+			}
 			if call.Name != ReportBlockerTool {
 				return loop.Handled{}, nil
 			}
@@ -243,7 +258,7 @@ func (n *nativeSession) Round(ctx context.Context, in executor.Input) (executor.
 			if err := b.Save(Continuation{Stage: StageTool, Owner: "build", Input: input, Completed: done}); err != nil {
 				return err
 			}
-			if call.Name == "shell" {
+			if call.Name == "shell" || (call.Name == "write_file" && b.protected != nil) {
 				return b.BaselineIntact()
 			}
 			return nil
