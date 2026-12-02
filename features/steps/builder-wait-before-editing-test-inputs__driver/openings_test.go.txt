@@ -1,0 +1,22 @@
+package build
+
+import (
+	"encoding/json"
+	"fmt"
+	"testing"
+)
+
+// Capture the model-facing text from the same deterministic fixture as the opening goldens.
+func TestAcceptanceCandidateCheckOpenings(t *testing.T) {
+	native := openings(t, extCombo{name: "native/native"}, nil)["builder"]
+	var request map[string]any
+	if err := json.Unmarshal([]byte(native), &request); err != nil {
+		t.Fatalf("decode the fixture's native builder request: %v", err)
+	}
+	external := openings(t, extCombo{name: "external/native", extBuild: true}, nil)["builder.stable"]
+	data, err := json.Marshal(map[string]string{"native": plainText(request), "external": external})
+	if err != nil {
+		t.Fatal(err)
+	}
+	fmt.Printf("CANDIDATE_CHECK_OPENINGS %s\n", data)
+}
