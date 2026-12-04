@@ -1,0 +1,61 @@
+{
+  "correct": {
+    "files": {
+      "build/baseline_cache_test.go": {
+        "patch": "--- a/build/baseline_cache_test.go\n+++ b/build/baseline_cache_test.go\n@@ -145,12 +145,3 @@\n \tgit(root, \"commit\", \"-qm\", \"base\")\n-\t// Git gives a checkout modes of 0666/0777 &^ umask, so the main checkout's files are\n-\t// remade by git too: both checkouts then carry the modes of the umask the test runs under.\n-\tfor _, name := range []string{\"tracked\", \".gitignore\"} {\n-\t\tif err := os.Remove(filepath.Join(root, name)); err != nil {\n-\t\t\tt.Fatal(err)\n-\t\t}\n-\t}\n-\tgit(root, \"checkout\", \"--\", \".\")\n-\tother := filepath.Join(t.TempDir(), \"worktree\")\n-\tgit(root, \"worktree\", \"add\", \"-q\", \"--detach\", other, \"HEAD\")\n+\talias := root + string(os.PathSeparator) + \".\"\n \tchecks := []project.Check{{Name: \"a\", Run: \":\"}, {Name: \"b\", Run: \"true\"}}\n@@ -165,4 +156,4 @@\n \tbase := identity(root, checks)\n-\tif got := identity(other, checks); got != base {\n-\t\tt.Fatalf(\"worktree identity differs: %s %s\", base, got)\n+\tif got := identity(alias, checks); got != base {\n+\t\tt.Fatalf(\"equivalent repository paths have different identities: %s %s\", base, got)\n \t}\n@@ -402,4 +393,5 @@\n \tgit(root, \"checkout\", \"--\", \".\")\n-\tother := filepath.Join(t.TempDir(), \"worktree\")\n-\tgit(root, \"worktree\", \"add\", \"-q\", \"--detach\", other, \"HEAD\")\n+\tindependent := t.TempDir()\n+\t// Use Git transport so the destination owns its Git directory and objects.\n+\tgit(root, \"clone\", \"-q\", \"--no-local\", root, independent)\n \tchild := func(dir string) string {\n@@ -423,3 +415,3 @@\n \t}\n-\tsecond := child(other)\n+\tsecond := child(root)\n \tif !strings.Contains(second, `\"event\":\"baseline_reuse\"`) || strings.Contains(second, `\"event\":\"command_result\"`) {\n@@ -440,12 +432,2 @@\n \t}\n-\tindependent := t.TempDir()\n-\tgit(independent, \"init\", \"-q\")\n-\tif err := os.Mkdir(filepath.Join(independent, \".kogen\"), 0755); err != nil {\n-\t\tt.Fatal(err)\n-\t}\n-\tif err := os.WriteFile(filepath.Join(independent, \".kogen\", \"keep\"), []byte(\"x\"), 0644); err != nil {\n-\t\tt.Fatal(err)\n-\t}\n-\tgit(independent, \"add\", \".\")\n-\tgit(independent, \"commit\", \"-qm\", \"base\")\n \tif out := child(independent); strings.Contains(out, `\"event\":\"baseline_reuse\"`) || !strings.Contains(out, `\"event\":\"command_result\"`) {\n@@ -462,3 +444,3 @@\n \t\twg.Add(1)\n-\t\tgo func(i int) { defer wg.Done(); results[i] = child(other) }(i)\n+\t\tgo func(i int) { defer wg.Done(); results[i] = child(root) }(i)\n \t}\n@@ -476,3 +458,3 @@\n \t\t}\n-\t\tout := child(other)\n+\t\tout := child(root)\n \t\tif strings.Contains(out, `\"event\":\"baseline_reuse\"`) || !strings.Contains(out, `\"event\":\"command_result\"`) {\n"
+      }
+    }
+  },
+  "wrong": [
+    {
+      "name": "Different spelling changes identity",
+      "scenario": "Same-custody repeat reuses",
+      "step": "Then build-use-ordinary-baseline-fixtures: \"TestBaselinePerBaseIdentity, TestBaselinePerBaseCustody\" each pass in the Go output",
+      "files": {
+        "build/baseline_cache.go": {
+          "patch": "--- a/build/baseline_cache.go\n+++ b/build/baseline_cache.go\n@@ -55,2 +55,3 @@\n \t\tput(common)\n+\t\tput(root)\n \t\tput(checks)\n"
+        }
+      }
+    },
+    {
+      "name": "Repeat incorrectly runs under separate custody",
+      "scenario": "Same-custody repeat reuses",
+      "step": "Then build-use-ordinary-baseline-fixtures: \"TestBaselinePerBaseIdentity, TestBaselinePerBaseCustody\" each pass in the Go output",
+      "files": {
+        "build/baseline_cache_test.go": {
+          "patch": "--- a/build/baseline_cache_test.go\n+++ b/build/baseline_cache_test.go\n@@ -415,3 +415,3 @@\n \t}\n-\tsecond := child(root)\n+\tsecond := child(independent)\n \tif !strings.Contains(second, `\"event\":\"baseline_reuse\"`) || strings.Contains(second, `\"event\":\"command_result\"`) {\n"
+        }
+      }
+    },
+    {
+      "name": "Separate repository inherits the prior pass",
+      "scenario": "Separate repository does not inherit",
+      "step": "Then build-use-ordinary-baseline-fixtures: \"TestBaselinePerBaseCustody\" each pass in the Go output",
+      "files": {
+        "build/baseline_cache.go": {
+          "patch": "--- a/build/baseline_cache.go\n+++ b/build/baseline_cache.go\n@@ -54,3 +54,2 @@\n \t\tput(\"kogen-baseline-v1\")\n-\t\tput(common)\n \t\tput(checks)\n@@ -162,2 +161,11 @@\n \traw, err := os.ReadFile(baselineCachePath(dir, digest, index))\n+\tif os.IsNotExist(err) {\n+\t\t// Fault injection: look for evidence outside the current Git custody.\n+\t\tmatches, _ := filepath.Glob(filepath.Join(filepath.Dir(dir), \"..\", \"..\", \"*\", \".git\", \"kogen-baselines\", filepath.Base(baselineCachePath(dir, digest, index))))\n+\t\tfor _, match := range matches {\n+\t\t\tif raw, err = os.ReadFile(match); err == nil {\n+\t\t\t\tbreak\n+\t\t\t}\n+\t\t}\n+\t}\n \tif err != nil || json.Unmarshal(raw, &e) != nil {\n"
+        }
+      }
+    },
+    {
+      "name": "Concurrent-publication control is weakened",
+      "scenario": "Existing controls unchanged",
+      "step": "And build-use-ordinary-baseline-fixtures: the original cache control assertions are unchanged",
+      "files": {
+        "build/baseline_cache_test.go": {
+          "patch": "--- a/build/baseline_cache_test.go\n+++ b/build/baseline_cache_test.go\n@@ -449,3 +449,3 @@\n \t\thit, fresh := strings.Contains(out, `\"event\":\"baseline_reuse\"`), strings.Contains(out, `\"event\":\"command_result\"`)\n-\t\tif hit == fresh {\n+\t\tif hit && fresh {\n \t\t\tt.Fatalf(\"incomplete concurrent result: %s\", out)\n"
+        }
+      }
+    },
+    {
+      "name": "A fixture creates a linked worktree",
+      "scenario": "No linked worktrees",
+      "step": "Then build-use-ordinary-baseline-fixtures: the run creates no linked worktrees",
+      "files": {
+        "build/baseline_cache_test.go": {
+          "patch": "--- a/build/baseline_cache_test.go\n+++ b/build/baseline_cache_test.go\n@@ -145,2 +145,4 @@\n \tgit(root, \"commit\", \"-qm\", \"base\")\n+\tlinked := filepath.Join(t.TempDir(), \"linked\")\n+\tgit(root, \"worktree\", \"add\", \"-q\", \"--detach\", linked, \"HEAD\")\n \talias := root + string(os.PathSeparator) + \".\"\n"
+        }
+      }
+    }
+  ]
+}

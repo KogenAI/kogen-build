@@ -1,0 +1,23 @@
+{
+  "good": {
+    "status": 0,
+    "stdout": "=== RUN   TestBaselineCacheTreeAndCustody\n=== PAUSE TestBaselineCacheTreeAndCustody\n=== RUN   TestBaselinePerBaseEligibility\n=== PAUSE TestBaselinePerBaseEligibility\n=== CONT  TestBaselineCacheTreeAndCustody\n=== CONT  TestBaselinePerBaseEligibility\n--- PASS: TestBaselineCacheTreeAndCustody (0.24s)\n--- PASS: TestBaselinePerBaseEligibility (0.46s)\nPASS\nok  \tgithub.com/KogenAI/kogen-build/build\t0.515s\n",
+    "trace": "trace: built-in: git init -q\n",
+    "command": "go test -count=1 -v ./build -run ^TestBaseline(CacheTreeAndCustody|PerBaseEligibility)$"
+  },
+  "bad": {
+    "status": 0,
+    "stdout": "=== RUN   TestBaselineCacheTreeAndCustody\n=== PAUSE TestBaselineCacheTreeAndCustody\n=== RUN   TestBaselinePerBaseIdentity\n=== PAUSE TestBaselinePerBaseIdentity\n=== RUN   TestBaselinePerBaseCustody\n=== PAUSE TestBaselinePerBaseCustody\n=== CONT  TestBaselineCacheTreeAndCustody\n=== CONT  TestBaselinePerBaseCustody\n=== CONT  TestBaselinePerBaseIdentity\n--- PASS: TestBaselineCacheTreeAndCustody (0.29s)\n--- PASS: TestBaselinePerBaseCustody (2.59s)\n--- PASS: TestBaselinePerBaseIdentity (3.16s)\nPASS\nok  \tgithub.com/KogenAI/kogen-build/build\t3.216s\n",
+    "trace": "trace: built-in: git init -q\ntrace: built-in: git init -q\ntrace: built-in: git init -q\ntrace: built-in: git worktree add -q --detach\ntrace: built-in: git worktree add -q --detach\ntrace: built-in: git init -q\n",
+    "command": "go test -count=1 -v ./build -run ^TestBaseline(CacheTreeAndCustody|PerBase(Identity|Custody))$"
+  },
+  "digests": {
+    "TestBaselineCacheTreeAndCustody": "b14253e3a759091b683e8addb3a3dce97f5e4665b0607c3cd6b8051bdb2df4ad",
+    "TestBaselinePerBaseEligibility": "01b2d2898aee3a859cd97d92c92e26842c0a221db39bb748e7e7f20fb5ce5421",
+    "TestBaselineComparisonPassingOutput": "5fe7ee4992db307eb5449f18cfb249cb4bd6660f486209e88fbc7b910cca4093",
+    "TestBaselinePerBaseFailures": "578673de12494614b4293ea5d232cf00f7bb21f57257b8066795b09153ea8751",
+    "changed-input controls": "6a26b583b9a5f094dcf2ff59bc1d36d119cccdbbd0a2e2044d8b51baff52ff9d",
+    "private-record control": "c362a69c8ca9f0837a3777f44c268b4aecb473fb0f10512a161042592784f652",
+    "concurrent-publication and invalid-record controls": "aa5203cc430dd2d160bd02df409e6c1f582bc93457fc7c0204eca9f05cad11c8"
+  }
+}

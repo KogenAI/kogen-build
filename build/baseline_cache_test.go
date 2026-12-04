@@ -143,16 +143,7 @@ func TestBaselinePerBaseIdentity(t *testing.T) {
 	}
 	git(root, "add", ".")
 	git(root, "commit", "-qm", "base")
-	// Git gives a checkout modes of 0666/0777 &^ umask, so the main checkout's files are
-	// remade by git too: both checkouts then carry the modes of the umask the test runs under.
-	for _, name := range []string{"tracked", ".gitignore"} {
-		if err := os.Remove(filepath.Join(root, name)); err != nil {
-			t.Fatal(err)
-		}
-	}
-	git(root, "checkout", "--", ".")
-	other := filepath.Join(t.TempDir(), "worktree")
-	git(root, "worktree", "add", "-q", "--detach", other, "HEAD")
+	alias := root + string(os.PathSeparator) + "."
 	checks := []project.Check{{Name: "a", Run: ":"}, {Name: "b", Run: "true"}}
 	identity := func(path string, cs []project.Check) string {
 		t.Helper()
@@ -163,8 +154,8 @@ func TestBaselinePerBaseIdentity(t *testing.T) {
 		return id
 	}
 	base := identity(root, checks)
-	if got := identity(other, checks); got != base {
-		t.Fatalf("worktree identity differs: %s %s", base, got)
+	if got := identity(alias, checks); got != base {
+		t.Fatalf("equivalent repository paths have different identities: %s %s", base, got)
 	}
 	changed := func() {
 		t.Helper()
@@ -400,8 +391,9 @@ func TestBaselinePerBaseCustody(t *testing.T) {
 		t.Fatal(err)
 	}
 	git(root, "checkout", "--", ".")
-	other := filepath.Join(t.TempDir(), "worktree")
-	git(root, "worktree", "add", "-q", "--detach", other, "HEAD")
+	independent := t.TempDir()
+	// Use Git transport so the destination owns its Git directory and objects.
+	git(root, "clone", "-q", "--no-local", root, independent)
 	child := func(dir string) string {
 		t.Helper()
 		exe, err := os.Executable()
@@ -421,7 +413,7 @@ func TestBaselinePerBaseCustody(t *testing.T) {
 	if !strings.Contains(first, `"event":"command_result"`) || strings.Contains(first, `"event":"baseline_reuse"`) {
 		t.Fatalf("first events %s", first)
 	}
-	second := child(other)
+	second := child(root)
 	if !strings.Contains(second, `"event":"baseline_reuse"`) || strings.Contains(second, `"event":"command_result"`) {
 		t.Fatalf("second events %s", second)
 	}
@@ -438,16 +430,6 @@ func TestBaselinePerBaseCustody(t *testing.T) {
 	if strings.Contains(string(raw), "private-custody-secret-724") {
 		t.Fatal("persisted secret")
 	}
-	independent := t.TempDir()
-	git(independent, "init", "-q")
-	if err := os.Mkdir(filepath.Join(independent, ".kogen"), 0755); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(independent, ".kogen", "keep"), []byte("x"), 0644); err != nil {
-		t.Fatal(err)
-	}
-	git(independent, "add", ".")
-	git(independent, "commit", "-qm", "base")
 	if out := child(independent); strings.Contains(out, `"event":"baseline_reuse"`) || !strings.Contains(out, `"event":"command_result"`) {
 		t.Fatalf("independent repository reused: %s", out)
 	}
@@ -460,7 +442,7 @@ func TestBaselinePerBaseCustody(t *testing.T) {
 	var wg sync.WaitGroup
 	for i := range results {
 		wg.Add(1)
-		go func(i int) { defer wg.Done(); results[i] = child(other) }(i)
+		go func(i int) { defer wg.Done(); results[i] = child(root) }(i)
 	}
 	wg.Wait()
 	for _, out := range results {
@@ -474,7 +456,7 @@ func TestBaselinePerBaseCustody(t *testing.T) {
 		if err := os.WriteFile(cache, []byte(broken), 0600); err != nil {
 			t.Fatal(err)
 		}
-		out := child(other)
+		out := child(root)
 		if strings.Contains(out, `"event":"baseline_reuse"`) || !strings.Contains(out, `"event":"command_result"`) {
 			t.Fatalf("broken entry reused: %s", out)
 		}
