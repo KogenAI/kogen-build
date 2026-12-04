@@ -1,0 +1,81 @@
+{
+  "correct": {
+    "files": {
+      "build/maintained.go": {
+        "patch": "--- a/build/maintained.go\n+++ b/build/maintained.go\n@@ -107,25 +107,48 @@\n \n func maintainedModels(root string) ([]project.ModelSpec, error) {\n \tdir := filepath.Join(root, \".kogen/models\")\n+\trefuse := func(path string, err error) error {\n+\t\treturn sys.Fail(\"candidate\", \"maintained_model_refused\", fmt.Sprintf(\"maintained model %s: %v\", path, err), 1)\n+\t}\n \tentries, err := os.ReadDir(dir)\n \tif os.IsNotExist(err) {\n \t\treturn nil, nil\n \t}\n \tif err != nil {\n-\t\treturn nil, err\n+\t\treturn nil, refuse(dir, err)\n \t}\n \tvar models []project.ModelSpec\n \tfor _, entry := range entries {\n \t\tif !entry.IsDir() {\n \t\t\tcontinue\n \t\t}\n-\t\tdata, err := os.ReadFile(filepath.Join(dir, entry.Name(), \"model.json\"))\n+\t\tchild := filepath.Join(dir, entry.Name())\n+\t\tcontents, err := os.ReadDir(child)\n \t\tif err != nil {\n-\t\t\treturn nil, err\n+\t\t\treturn nil, refuse(child, err)\n+\t\t}\n+\t\tif len(contents) == 0 {\n+\t\t\tcontinue\n+\t\t}\n+\t\tmanifest := filepath.Join(child, \"model.json\")\n+\t\tdata, err := os.ReadFile(manifest)\n+\t\tif err != nil {\n+\t\t\treturn nil, refuse(manifest, err)\n \t\t}\n \t\tvar spec project.ModelSpec\n-\t\tif err = json.Unmarshal(data, &spec); err != nil {\n-\t\t\treturn nil, err\n+\t\tif err := json.Unmarshal(data, &spec); err != nil {\n+\t\t\treturn nil, refuse(manifest, err)\n+\t\t}\n+\t\tif spec.Path == \"\" {\n+\t\t\treturn nil, refuse(manifest, fmt.Errorf(\"model path is missing\"))\n+\t\t}\n+\t\tsource := filepath.Join(root, spec.Path)\n+\t\tinfo, err := os.Stat(source)\n+\t\tif err != nil {\n+\t\t\treturn nil, refuse(source, err)\n+\t\t}\n+\t\tif !info.Mode().IsRegular() {\n+\t\t\treturn nil, refuse(source, fmt.Errorf(\"not a regular file\"))\n \t\t}\n \t\tmodels = append(models, spec)\n \t}\n"
+      }
+    }
+  },
+  "wrong": [
+    {
+      "name": "Refuse even the truly empty leftover",
+      "scenario": "A clean checkout can follow an archived prior candidate",
+      "step": "Then build-ignore-empty-leftover-model-directories: the native test selection \"TestLeftoverSequentialBuild\" passes",
+      "files": {
+        "build/maintained.go": {
+          "patch": "--- a/build/maintained.go\n+++ b/build/maintained.go\n@@ -127,7 +127,7 @@\n \t\tif err != nil {\n \t\t\treturn nil, refuse(child, err)\n \t\t}\n-\t\tif len(contents) == 0 {\n+\t\tif len(contents) == 0 && entry.Name() != \"studio-retire-browser-product-ui\" {\n \t\t\tcontinue\n \t\t}\n \t\tmanifest := filepath.Join(child, \"model.json\")\n"
+        }
+      }
+    },
+    {
+      "name": "Delete genuinely empty directories",
+      "scenario": "A clean checkout can follow an archived prior candidate",
+      "step": "Then build-ignore-empty-leftover-model-directories: the native test selection \"TestLeftoverSequentialBuild\" passes",
+      "files": {
+        "build/maintained.go": {
+          "patch": "--- a/build/maintained.go\n+++ b/build/maintained.go\n@@ -128,6 +128,7 @@\n \t\t\treturn nil, refuse(child, err)\n \t\t}\n \t\tif len(contents) == 0 {\n+\t\t\t_ = os.Remove(child)\n \t\t\tcontinue\n \t\t}\n \t\tmanifest := filepath.Join(child, \"model.json\")\n"
+        }
+      }
+    },
+    {
+      "name": "Ignore all complete maintained models",
+      "scenario": "Keep verifying complete unrelated models and refuse invalid input",
+      "step": "Then build-ignore-empty-leftover-model-directories: the native test selection \"TestLeftoverNonemptyModels\" passes",
+      "files": {
+        "build/maintained.go": {
+          "patch": "--- a/build/maintained.go\n+++ b/build/maintained.go\n@@ -150,7 +150,7 @@\n \t\tif !info.Mode().IsRegular() {\n \t\t\treturn nil, refuse(source, fmt.Errorf(\"not a regular file\"))\n \t\t}\n-\t\tmodels = append(models, spec)\n+\t\t_ = spec\n \t}\n \treturn models, nil\n }\n"
+        }
+      }
+    },
+    {
+      "name": "Treat missing manifests as empty even in nonempty directories",
+      "scenario": "Keep verifying complete unrelated models and refuse invalid input",
+      "step": "Then build-ignore-empty-leftover-model-directories: the native test selection \"TestLeftoverNonemptyModels\" passes",
+      "files": {
+        "build/maintained.go": {
+          "patch": "--- a/build/maintained.go\n+++ b/build/maintained.go\n@@ -132,6 +132,9 @@\n \t\t}\n \t\tmanifest := filepath.Join(child, \"model.json\")\n \t\tdata, err := os.ReadFile(manifest)\n+\t\tif os.IsNotExist(err) {\n+\t\t\tcontinue\n+\t\t}\n \t\tif err != nil {\n \t\t\treturn nil, refuse(manifest, err)\n \t\t}\n"
+        }
+      }
+    },
+    {
+      "name": "Refuse malformed JSON without naming its manifest",
+      "scenario": "Keep verifying complete unrelated models and refuse invalid input",
+      "step": "Then build-ignore-empty-leftover-model-directories: the native test selection \"TestLeftoverNonemptyModels\" passes",
+      "files": {
+        "build/maintained.go": {
+          "patch": "--- a/build/maintained.go\n+++ b/build/maintained.go\n@@ -137,7 +137,7 @@\n \t\t}\n \t\tvar spec project.ModelSpec\n \t\tif err := json.Unmarshal(data, &spec); err != nil {\n-\t\t\treturn nil, refuse(manifest, err)\n+\t\t\treturn nil, sys.Fail(\"candidate\", \"maintained_model_refused\", err.Error(), 1)\n \t\t}\n \t\tif spec.Path == \"\" {\n \t\t\treturn nil, refuse(manifest, fmt.Errorf(\"model path is missing\"))\n"
+        }
+      }
+    },
+    {
+      "name": "Ignore missing source named by a valid manifest",
+      "scenario": "Keep verifying complete unrelated models and refuse invalid input",
+      "step": "Then build-ignore-empty-leftover-model-directories: the native test selection \"TestLeftoverNonemptyModels\" passes",
+      "files": {
+        "build/maintained.go": {
+          "patch": "--- a/build/maintained.go\n+++ b/build/maintained.go\n@@ -144,6 +144,9 @@\n \t\t}\n \t\tsource := filepath.Join(root, spec.Path)\n \t\tinfo, err := os.Stat(source)\n+\t\tif os.IsNotExist(err) {\n+\t\t\tcontinue\n+\t\t}\n \t\tif err != nil {\n \t\t\treturn nil, refuse(source, err)\n \t\t}\n"
+        }
+      }
+    },
+    {
+      "name": "Report success at builder_verify without resuming",
+      "scenario": "Resume the exact saved candidate without bypassing Verify or Review",
+      "step": "Then build-ignore-empty-leftover-model-directories: the native test selection \"TestLeftoverResumeBuilderVerify,TestPromoteEmptyDirectoryUsesApprovedModel\" passes",
+      "files": {
+        "build/builder.go": {
+          "patch": "--- a/build/builder.go\n+++ b/build/builder.go\n@@ -464,6 +464,9 @@\n \tcase StageBuilder:\n \t\treturn b.drive(ctx, b.nativeSession(c.Input, nil, nil), executor.Input{}, false)\n \tcase StageBuilderVerify:\n+\t\tif c.Finish != nil {\n+\t\t\treturn nil\n+\t\t}\n \t\tsess := b.nativeSession(nil, c.Input, c.Finish)\n \t\tfeedback, landed, err := b.roundEnd(ctx)\n \t\tif err != nil || landed {\n"
+        }
+      }
+    }
+  ]
+}

@@ -10,6 +10,7 @@ import (
 	"testing"
 
 	"github.com/KogenAI/kogen-coordinator/project"
+	"github.com/KogenAI/kogen-loop/sys"
 	"github.com/KogenAI/kogen-verification/verify"
 )
 
@@ -227,5 +228,50 @@ func TestPromoteEmptyApprovedSourceRefused(t *testing.T) {
 	entries, err := os.ReadDir(dir)
 	if err != nil || len(entries) != 0 {
 		t.Fatalf("model directory changed: %v, %v", entries, err)
+	}
+}
+
+func TestMaintainedModelsDiscovery(t *testing.T) {
+	t.Parallel()
+	root := t.TempDir()
+	if specs, err := maintainedModels(root); err != nil || specs != nil {
+		t.Fatalf("absent models root: %#v, %v", specs, err)
+	}
+	dir := filepath.Join(root, ".kogen/models")
+	writeFile(t, filepath.Join(dir, "stray"), "not a directory\n", 0644)
+	empty := filepath.Join(dir, "leftover")
+	if err := os.MkdirAll(empty, 0755); err != nil {
+		t.Fatal(err)
+	}
+	if specs, err := maintainedModels(root); err != nil || specs != nil {
+		t.Fatalf("non-directory entry and empty leftover: %#v, %v", specs, err)
+	}
+	if entries, err := os.ReadDir(empty); err != nil || len(entries) != 0 {
+		t.Fatalf("empty leftover changed: %v, %v", entries, err)
+	}
+	for _, tc := range []struct {
+		name  string
+		files map[string]string
+		want  string
+	}{
+		{"no_model_path", map[string]string{".kogen/models/incomplete/model.json": "{}", ".kogen/models/incomplete/model.qnt": "module incomplete {}\n"}, ".kogen/models/incomplete/model.json"},
+		{"directory_source", map[string]string{".kogen/models/dirsource/model.json": `{"path":".kogen/models/dirsource/model.qnt"}`, ".kogen/models/dirsource/model.qnt/keep": "x"}, ".kogen/models/dirsource/model.qnt"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			root := t.TempDir()
+			for path, data := range tc.files {
+				writeFile(t, filepath.Join(root, path), data, 0644)
+			}
+			_, err := maintainedModels(root)
+			e, ok := sys.AsError(err)
+			if !ok || e.Class != "candidate" || e.Exit != 1 || !strings.Contains(e.Detail, tc.want) {
+				t.Fatalf("wanted candidate refusal naming %s, got %v", tc.want, err)
+			}
+			for path, data := range tc.files {
+				if got, err := os.ReadFile(filepath.Join(root, path)); err != nil || string(got) != data {
+					t.Fatalf("input %s changed: %q, %v", path, got, err)
+				}
+			}
+		})
 	}
 }

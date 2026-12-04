@@ -107,25 +107,48 @@ func (b *Attempt) promoteModel() error {
 
 func maintainedModels(root string) ([]project.ModelSpec, error) {
 	dir := filepath.Join(root, ".kogen/models")
+	refuse := func(path string, err error) error {
+		return sys.Fail("candidate", "maintained_model_refused", fmt.Sprintf("maintained model %s: %v", path, err), 1)
+	}
 	entries, err := os.ReadDir(dir)
 	if os.IsNotExist(err) {
 		return nil, nil
 	}
 	if err != nil {
-		return nil, err
+		return nil, refuse(dir, err)
 	}
 	var models []project.ModelSpec
 	for _, entry := range entries {
 		if !entry.IsDir() {
 			continue
 		}
-		data, err := os.ReadFile(filepath.Join(dir, entry.Name(), "model.json"))
+		child := filepath.Join(dir, entry.Name())
+		contents, err := os.ReadDir(child)
 		if err != nil {
-			return nil, err
+			return nil, refuse(child, err)
+		}
+		if len(contents) == 0 {
+			continue
+		}
+		manifest := filepath.Join(child, "model.json")
+		data, err := os.ReadFile(manifest)
+		if err != nil {
+			return nil, refuse(manifest, err)
 		}
 		var spec project.ModelSpec
-		if err = json.Unmarshal(data, &spec); err != nil {
-			return nil, err
+		if err := json.Unmarshal(data, &spec); err != nil {
+			return nil, refuse(manifest, err)
+		}
+		if spec.Path == "" {
+			return nil, refuse(manifest, fmt.Errorf("model path is missing"))
+		}
+		source := filepath.Join(root, spec.Path)
+		info, err := os.Stat(source)
+		if err != nil {
+			return nil, refuse(source, err)
+		}
+		if !info.Mode().IsRegular() {
+			return nil, refuse(source, fmt.Errorf("not a regular file"))
 		}
 		models = append(models, spec)
 	}

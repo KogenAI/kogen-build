@@ -1,0 +1,270 @@
+package build
+
+import (
+	"encoding/json"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"github.com/KogenAI/kogen-coordinator/project"
+	"github.com/KogenAI/kogen-verification/verify"
+)
+
+const leftoverPrior = "studio-retire-browser-product-ui"
+const leftoverDir = ".kogen/models/" + leftoverPrior
+
+func leftoverRead(t *testing.T, path string) string {
+	t.Helper()
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(data)
+}
+
+func leftoverManifest(t *testing.T, path string) string {
+	t.Helper()
+	data, err := json.Marshal(project.ModelSpec{Path: path, Invariants: []string{"Safe"}, Seed: "7", Samples: "3", Steps: "4"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(data)
+}
+
+func leftoverEmpty(t *testing.T, dir string) os.FileInfo {
+	t.Helper()
+	info, err := os.Lstat(dir)
+	if err != nil || !info.IsDir() {
+		t.Fatalf("expected real directory %s: %v", dir, err)
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil || len(entries) != 0 {
+		t.Fatalf("expected empty directory %s: %v (%v)", dir, entries, err)
+	}
+	return info
+}
+
+func leftoverUnchanged(t *testing.T, before os.FileInfo, dir string) {
+	t.Helper()
+	after := leftoverEmpty(t, dir)
+	if !os.SameFile(before, after) || before.Mode() != after.Mode() || !before.ModTime().Equal(after.ModTime()) {
+		t.Fatalf("empty directory %s was replaced or modified: before %v, after %v", dir, before, after)
+	}
+}
+
+func TestLeftoverSequentialBuild(t *testing.T) {
+	e := newEnv(t, func(c *project.Config) {
+		c.Fix = []string{"true"}
+		c.Checks = []project.Check{{Name: "ordinary", Run: `if grep -qx candidate app.txt; then echo ORDINARY-GATE-RED; exit 6; fi`}}
+	})
+	e.write(project.IntentMDPath(leftoverPrior), strings.ReplaceAll(e.read(project.IntentMDPath(testSlug)), "fixture", leftoverPrior))
+	e.write(project.FeaturePath(leftoverPrior), testFeature)
+	e.run("git", "add", ".kogen/intents", stepsFile)
+	e.run("git", "commit", "-qm", "two approved-contract fixtures")
+	e.approve()
+	cfg, err := project.LoadConfig(e.root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	baseline, err := project.Baseline(e.root, leftoverPrior, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	start := e.head()
+	if err := project.WriteApproval(e.root, project.Approval{Slug: leftoverPrior, SHA256: project.Hash(e.root, baseline), Base: start, Approver: "Kogen Integration <kogen-integration@example.invalid>", ApprovedAt: "2026-10-22T00:00:00Z"}); err != nil {
+		t.Fatal(err)
+	}
+	eq(t, "before prior Build", e.gitOut("status", "--porcelain"), "")
+	source := "module prior { val Safe = true }\n"
+	manifest := leftoverManifest(t, leftoverDir+"/model.qnt")
+	f := e.prov
+	f.then(f.calls("write_file", map[string]any{"path": leftoverDir + "/model.json", "content": manifest},
+		"write_file", map[string]any{"path": leftoverDir + "/model.qnt", "content": source}), refused())
+	prior := e.build(func(in *Input) { in.Slug = leftoverPrior })
+	if prior.exit != 4 {
+		t.Fatalf("prior Build did not stop with the fixture refusal: exit %d, %v\n%s\n%s", prior.exit, prior.err, prior.shown(), prior.errs)
+	}
+	id := e.onlyRun()
+	checkpoint := e.runPath(id, "checkpoint.json")
+	saved := leftoverRead(t, checkpoint)
+	eq(t, "untracked prior candidate", e.gitOut("status", "--porcelain", "--untracked-files=all"), "?? "+leftoverDir+"/model.json\n?? "+leftoverDir+"/model.qnt")
+	eq(t, "prior model source", e.read(leftoverDir+"/model.qnt"), source)
+	eq(t, "prior model manifest", e.read(leftoverDir+"/model.json"), manifest)
+
+	// Simulate recovery by archiving files outside the checkout, not the directory.
+	archive := t.TempDir()
+	dir := filepath.Join(e.root, leftoverDir)
+	for _, name := range []string{"model.json", "model.qnt"} {
+		if err := os.Rename(filepath.Join(dir, name), filepath.Join(archive, name)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	before := leftoverEmpty(t, dir)
+	eq(t, "clean checkout after archiving", e.gitOut("status", "--porcelain", "--untracked-files=all"), "")
+	eq(t, "unchanged HEAD", e.head(), start)
+
+	f.replace(append(landScript(f), sayings(5)...)...)
+	a := e.reviewed()
+	if a.exit != 1 {
+		t.Fatalf("wanted the subsequent Build's ordinary red gate to stop delivery, got exit %d, %v\n%s\n%s", a.exit, a.err, a.shown(), a.errs)
+	}
+	contains(t, "numbered native Verify", a.errs.String(), "kogen: verifying (pass 1)")
+	contains(t, "ordinary check outcome", a.shown(), "still failing: ordinary")
+	var next string
+	for _, run := range e.runIDs() {
+		if run != id {
+			next = run
+		}
+	}
+	res := e.result(next)
+	eq(t, "subsequent Intent", res["slug"], any(testSlug))
+	eq(t, "stop", res["outcome"], any("no_progress"))
+	rows := checkRows(t, res)
+	if len(rows) != 1 {
+		t.Fatalf("ordinary gate records: %v", rows)
+	}
+	expectSide(t, rows[0], "after", "failed", 6, "ORDINARY-GATE-RED")
+	leftoverUnchanged(t, before, dir)
+	eq(t, "archived model source", leftoverRead(t, filepath.Join(archive, "model.qnt")), source)
+	eq(t, "archived manifest", leftoverRead(t, filepath.Join(archive, "model.json")), manifest)
+	eq(t, "prior checkpoint", leftoverRead(t, checkpoint), saved)
+	eq(t, "candidate retained", e.read("app.txt"), "candidate\n")
+	eq(t, "no commit", e.head(), start)
+	eq(t, "no review of red candidate", len(f.reviewRequests()), 0)
+}
+
+func TestLeftoverNonemptyModels(t *testing.T) {
+	const dir = ".kogen/models/other"
+	const qnt = dir + "/model.qnt"
+	const manifest = dir + "/model.json"
+	const source = "module other { val Safe = true }\n"
+	record := leftoverManifest(t, qnt)
+	for _, tc := range []struct {
+		name    string
+		files   map[string]string
+		failure string
+	}{
+		{"complete", map[string]string{qnt: source, manifest: record}, ""},
+		{"missing_manifest", map[string]string{qnt: source}, manifest},
+		{"malformed_manifest", map[string]string{qnt: source, manifest: "{not json"}, manifest},
+		{"missing_source", map[string]string{manifest: record}, qnt},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			e := newEnv(t)
+			for path, data := range tc.files {
+				e.write(path, data)
+			}
+			e.run("git", "add", ".kogen/models")
+			e.run("git", "commit", "-qm", "maintained model fixture")
+			e.approve()
+			start := e.head()
+			node, err := exec.LookPath("node")
+			if err != nil {
+				t.Fatal(err)
+			}
+			trace := filepath.Join(e.aux, "models.trace")
+			tool := filepath.Join(e.aux, "quint.js")
+			writeFile(t, tool, `const fs=require('fs');fs.appendFileSync(process.env.MODEL_TRACE, JSON.stringify(process.argv.slice(2))+'\n');`, 0644)
+			e.extraEnv = append(e.extraEnv, "MODEL_TRACE="+trace)
+			e.prov.then(landScript(e.prov)...).then(submit(e.prov, "approve"))
+			a := e.reviewed(func(in *Input) { in.Deps.Tools = verify.Tools{Node: node, Quint: tool} })
+			if tc.failure == "" {
+				if a.exit != 0 || a.err != nil {
+					t.Fatalf("complete maintained model did not pass: exit %d, %v\n%s\n%s", a.exit, a.err, a.shown(), a.errs)
+				}
+				want := `["typecheck","` + qnt + `"]` + "\n" + `["run","` + qnt + `","--backend","typescript","--invariant","Safe","--seed","7","--max-samples","3","--max-steps","4"]` + "\n"
+				eq(t, "maintained model tool calls", leftoverRead(t, trace), want)
+			} else {
+				if a.exit != 1 || a.err != nil {
+					t.Fatalf("wanted native refusal for %s: exit %d, %v\n%s\n%s", tc.failure, a.exit, a.err, a.shown(), a.errs)
+				}
+				contains(t, "path-specific refusal", a.shown()+a.errs.String(), tc.failure)
+				eq(t, "head on refusal", e.head(), start)
+				eq(t, "candidate retained", e.read("app.txt"), "candidate\n")
+				eq(t, "unchanged model state and index", e.gitOut("status", "--porcelain", "--untracked-files=all", "--", "app.txt", ".kogen/models"), "M app.txt")
+				eq(t, "no review", len(e.prov.reviewRequests()), 0)
+				id := e.onlyRun()
+				_, state := e.checkpoint(id)
+				eq(t, "checkpoint stage", state["continuation"].(map[string]any)["stage"], any("builder_verify"))
+				if _, err := os.Stat(trace); !os.IsNotExist(err) {
+					t.Fatalf("invalid input reached Quint or inspecting the trace failed: %v", err)
+				}
+			}
+			for path, data := range tc.files {
+				eq(t, "unchanged "+path, e.read(path), data)
+			}
+		})
+	}
+}
+
+func TestLeftoverResumeBuilderVerify(t *testing.T) {
+	aux := t.TempDir()
+	marker, release := filepath.Join(aux, "fix-started"), filepath.Join(aux, "fix-release")
+	e := newEnv(t, func(c *project.Config) {
+		c.Fix = []string{holdScript("touch "+shellQuote(marker), release)}
+		c.Checks = []project.Check{{Name: "ordinary", Run: "test -f app.txt"}}
+	})
+	e.run("git", "add", ".kogen/intents", stepsFile)
+	e.run("git", "commit", "-qm", "approved contract fixture")
+	e.approve()
+	dir := filepath.Join(e.root, leftoverDir)
+	if err := os.MkdirAll(dir, 0755); err != nil {
+		t.Fatal(err)
+	}
+	before := leftoverEmpty(t, dir)
+	start := e.head()
+	f := e.prov
+	f.then(landScript(f)...)
+	a, done := e.startReviewed()
+	t.Cleanup(func() { a.s.Interrupt("SIGINT"); <-done })
+	waitForRunning(t, marker, done, a)
+	a.s.Interrupt("SIGINT")
+	<-done
+	eq(t, "interrupted Build", a.exit, 130)
+	id := e.onlyRun()
+	doc, state := e.checkpoint(id)
+	eq(t, "checkpoint stage", state["continuation"].(map[string]any)["stage"], any("builder_verify"))
+	checkpoint := e.runPath(id, "checkpoint.json")
+	checkpointBytes := leftoverRead(t, checkpoint)
+	oldResultPath := e.runPath(id, "result.json")
+	oldResult := leftoverRead(t, oldResultPath)
+	approvalPath := project.ApprovalPath(e.root, testSlug)
+	approval := leftoverRead(t, approvalPath)
+	requests := f.count()
+	writeFile(t, release, "", 0644)
+	f.replace(submit(f, "approve"))
+	refuse := func(reason, candidate string) {
+		t.Helper()
+		r := e.resumeReviewed(id)
+		eq(t, reason+" exit", r.exit, 1)
+		contains(t, "native refusal", r.shown(), "candidate/resume_refused")
+		contains(t, "refusal reason", r.shown(), reason)
+		eq(t, "no provider request", f.count(), requests)
+		eq(t, "no new run", e.onlyRun(), id)
+		eq(t, "unchanged head", e.head(), start)
+		eq(t, "candidate left in place", e.read("app.txt"), candidate)
+		eq(t, "unchanged checkpoint", leftoverRead(t, checkpoint), checkpointBytes)
+	}
+	writeFile(t, approvalPath, approval+"\n", 0600)
+	refuse("approval changed", "candidate\n")
+	writeFile(t, approvalPath, approval, 0600)
+	e.write("app.txt", "changed candidate\n")
+	refuse("candidate contents/modes or unrelated paths changed: app.txt", "changed candidate\n")
+	e.write("app.txt", "candidate\n")
+
+	r := e.resumeReviewed(id)
+	if r.exit != 0 || r.err != nil {
+		t.Fatalf("exact saved candidate did not resume: exit %d, %v\n%s\n%s", r.exit, r.err, r.shown(), r.errs)
+	}
+	contains(t, "numbered native Verify", r.errs.String(), "kogen: verifying (pass 1)")
+	contains(t, "whole original acceptance", r.shown(), "acceptance 2/2")
+	contains(t, "independent verdict", r.shown(), "review: approved")
+	eq(t, "only the independent Review requested", f.count(), requests+1)
+	eq(t, "native reviewer", len(f.reviewRequests()), 1)
+	eq(t, "exact reviewed tree landed", any(e.gitOut("rev-parse", "HEAD^{tree}")), doc["candidate"])
+	eq(t, "one commit", e.gitOut("rev-list", "--count", start+"..HEAD"), "1")
+	eq(t, "original run result", leftoverRead(t, oldResultPath), oldResult)
+	leftoverUnchanged(t, before, dir)
+}
