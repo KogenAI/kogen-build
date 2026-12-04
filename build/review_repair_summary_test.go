@@ -3,6 +3,9 @@ package build
 import (
 	"context"
 	"encoding/json"
+	"io"
+	"net/http"
+	"net/http/httptest"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -129,5 +132,93 @@ func TestLandedSummaryNamesNativeReviewRepair(t *testing.T) {
 	r := e.resume(e.onlyRun(), func(in *ResumeInput) { in.Reviewer = second })
 	if r.exit != 0 || !strings.Contains(r.out.String(), "\n  review repaired: app.txt\n") {
 		t.Fatalf("resume exit %d\n%s", r.exit, r.shown())
+	}
+}
+
+// TestLandedSummaryNamesNativeLineup: a native landing names its distinct configured builder
+// and reviewer immediately under the landed header, before the unchanged completion lines.
+func TestLandedSummaryNamesNativeLineup(t *testing.T) {
+	t.Parallel()
+	e := newEnv(t)
+	e.setRole("build", "  build: {provider: chatgpt, model: gpt-6.1-terra, effort: high}\n")
+	e.setRole("review", "  review: {provider: chatgpt, model: gpt-6.1-sol, effort: low}\n")
+	e.run("git", "commit", "-qm", "native lineup")
+	e.approve()
+	e.prov.then(landScript(e.prov)...)
+	start := e.head()
+	a := e.build()
+	if a.exit != 0 || a.err != nil {
+		t.Fatalf("exit %d err %v\n%s", a.exit, a.err, a.shown())
+	}
+	if e.commitsSince(start) != "1" {
+		t.Fatalf("not exactly one commit:\n%s", a.out.String())
+	}
+	lines := landedLines(a.out.String())
+	i := indexOfLinePrefix(lines, "landed ")
+	if i < 0 || len(lines) < i+6 ||
+		lines[i+1] != "  build model: chatgpt/gpt-6.1-terra (high)" ||
+		lines[i+2] != "  review model: chatgpt/gpt-6.1-sol (low)" ||
+		lines[i+3] != "  checks: acceptance 2/2, model not applicable" ||
+		lines[i+4] != "  review: approved" ||
+		!strings.HasPrefix(lines[i+5], "  repairs: 0 · tokens: 2 · time: ") {
+		t.Fatalf("lineup lines do not follow the landing header in order:\n%s", a.out.String())
+	}
+}
+
+// TestLandedSummaryNamesExternalLineup: a mixed lineup names its native builder and its
+// external reviewer explicitly, without the builder's credential or private endpoint values,
+// and keeps the review repair and executor spend lines.
+func TestLandedSummaryNamesExternalLineup(t *testing.T) {
+	t.Parallel()
+	const key = "lineup-summary-test-key-not-real"
+	const route = "/lineup-summary-private/v1"
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost || r.URL.Path != route+"/chat/completions" || r.Header.Get("Authorization") != "Bearer "+key {
+			http.Error(w, "unexpected fixture request", http.StatusBadRequest)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		io.WriteString(w, `{"id":"lineup-summary","choices":[{"index":0,"message":{"role":"assistant","content":null,"tool_calls":[{"type":"function","id":"write","function":{"name":"write_file","arguments":"{\"path\":\"app.txt\",\"content\":\"candidate\\n\"}"}},{"type":"function","id":"finish","function":{"name":"finish","arguments":"{\"summary\":\"done\"}"}}]},"finish_reason":"tool_calls"}],"usage":{"prompt_tokens":1,"completion_tokens":1}}`)
+	}))
+	t.Cleanup(srv.Close)
+	e := newEnv(t)
+	e.setRole("build", "  build: {provider: openai-compatible, model: local-builder, effort: medium, base_url: "+srv.URL+route+"}\n")
+	e.setRole("review", "  review: {executor: claude-code, model: claude-opus-5-5, effort: xhigh}\n")
+	e.run("git", "commit", "-qm", "mixed lineup")
+	e.approve()
+	e.credentials()
+	writeFile(t, filepath.Join(e.home, ".kogen", "credentials", "openai-compatible.json"),
+		jsonText(map[string]any{"provider": "openai-compatible", "api_key": key, "origin": srv.URL}), 0o600)
+
+	f := newLineupExec(t)
+	f.review = func(_ int, root string, _ executor.Input, _ executor.Task) (executor.RoundResult, error) {
+		lineupWriteApp(t, root, "repaired\n")
+		return executor.RoundResult{Structured: verdictJSON("approve")}, nil
+	}
+	start := e.head()
+	a := e.build(withLineup(f), func(in *Input) { in.Client.HTTP = srv.Client() })
+	if a.exit != 0 || a.err != nil {
+		t.Fatalf("exit %d err %v\n%s", a.exit, a.err, a.shown())
+	}
+	if e.commitsSince(start) != "1" {
+		t.Fatalf("not exactly one commit:\n%s", a.out.String())
+	}
+	terminal := a.out.String() + a.errs.String()
+	for _, private := range []string{key, srv.URL, route} {
+		if strings.Contains(terminal, private) {
+			t.Fatalf("private value %q appeared in the terminal output:\n%s", private, terminal)
+		}
+	}
+	lines := landedLines(a.out.String())
+	i := indexOfLinePrefix(lines, "landed ")
+	if i < 0 || len(lines) < i+8 ||
+		lines[i+1] != "  build model: openai-compatible/local-builder (medium)" ||
+		lines[i+2] != "  review model: external claude-code/claude-opus-5-5 (xhigh)" ||
+		lines[i+3] != "  checks: acceptance 2/2, model not applicable" ||
+		lines[i+4] != "  review: approved" ||
+		lines[i+5] != "  review repaired: app.txt" ||
+		!strings.HasPrefix(lines[i+6], "  repairs: 1 · tokens: 2 · time: ") ||
+		lines[i+7] != "  review executor: claude-code (harness-reported tokens input=unknown cached=unknown output=unknown reasoning=unknown, estimate unknown)" {
+		t.Fatalf("lineup and completion lines do not follow the landing header in order:\n%s", a.out.String())
 	}
 }

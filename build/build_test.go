@@ -32,7 +32,7 @@ func TestBuildLandsOneCommitWithTheIntentTrailer(t *testing.T) {
 	}
 	id := e.onlyRun()
 	out := a.out.String()
-	re := regexp.MustCompile(`^building fixture\nlanded fixture ([0-9a-f]{8}) \(Build ` + id + `\)\n  checks: acceptance 2/2, model not applicable\n  review: approved\n  repairs: 0 · tokens: 2 · time: \d+s\n$`)
+	re := regexp.MustCompile(`^building fixture\nlanded fixture ([0-9a-f]{8}) \(Build ` + id + `\)\n  build model: chatgpt/gpt-6\.1-sol \(medium\)\n  review model: chatgpt/gpt-6\.1-terra \(medium\)\n  checks: acceptance 2/2, model not applicable\n  review: approved\n  repairs: 0 · tokens: 2 · time: \d+s\n$`)
 	if !re.MatchString(out) {
 		t.Fatalf("stdout %q", out)
 	}

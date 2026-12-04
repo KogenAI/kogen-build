@@ -1,0 +1,92 @@
+package build
+
+import (
+	"bytes"
+	"encoding/json"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"testing"
+
+	"github.com/KogenAI/kogen-executor/executor"
+)
+
+func lineupSummaryReport(t *testing.T, start string, e *env, terminal string, private ...string) {
+	t.Helper()
+	if e.commitsSince(start) != "1" {
+		t.Fatalf("expected exactly one Build commit:\n%s", terminal)
+	}
+	out, err := json.Marshal(struct {
+		Terminal string   `json:"terminal"`
+		Private  []string `json:"private"`
+	}{terminal, private})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(os.Getenv("LINEUP_SUMMARY_REPORT"), out, 0600); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestLineupSummaryAcceptanceNative(t *testing.T) {
+	e := newEnv(t)
+	e.setRole("build", "  build: {provider: chatgpt, model: gpt-6.1-terra, effort: high}\n")
+	e.setRole("review", "  review: {provider: chatgpt, model: gpt-6.1-sol, effort: low}\n")
+	e.run("git", "commit", "-qm", "native lineup")
+	e.approve()
+	e.credentials()
+	e.prov.then(landScript(e.prov)...)
+	e.prov.then(submit(e.prov, "approve"))
+
+	bin := filepath.Join(t.TempDir(), "kogen-build")
+	if out, err := exec.Command("go", "build", "-o", bin, "../cmd/kogen-build").CombinedOutput(); err != nil {
+		t.Fatalf("compile standalone CLI: %v\n%s", err, out)
+	}
+	start := e.head()
+	cmd := exec.Command(bin, "build", "--project", e.root, "--slug", testSlug)
+	cmd.Env = isolatedEnv("HOME="+e.home, "KOGEN_PROVIDER_URL="+e.prov.srv.URL, "KOGEN_AUTH_URL="+e.prov.srv.URL)
+	var stderr bytes.Buffer
+	cmd.Stderr = &stderr
+	if _, err := cmd.Output(); err != nil {
+		t.Fatalf("standalone Build: %v\n%s", err, &stderr)
+	}
+	lineupSummaryReport(t, start, e, stderr.String())
+}
+
+func TestLineupSummaryAcceptanceExternal(t *testing.T) {
+	const key = "lineup-fixture-key-not-real"
+	const route = "/lineup-fixture-private/v1"
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost || r.URL.Path != route+"/chat/completions" || r.Header.Get("Authorization") != "Bearer "+key {
+			http.Error(w, "unexpected fixture request", http.StatusBadRequest)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		io.WriteString(w, `{"id":"lineup-fixture","choices":[{"index":0,"message":{"role":"assistant","content":null,"tool_calls":[{"type":"function","id":"write","function":{"name":"write_file","arguments":"{\"path\":\"app.txt\",\"content\":\"candidate\\n\"}"}},{"type":"function","id":"finish","function":{"name":"finish","arguments":"{\"summary\":\"done\"}"}}]},"finish_reason":"tool_calls"}],"usage":{"prompt_tokens":1,"completion_tokens":1}}`)
+	}))
+	t.Cleanup(srv.Close)
+	e := newEnv(t)
+	base := srv.URL + route
+	e.setRole("build", "  build: {provider: openai-compatible, model: local-builder, effort: medium, base_url: "+base+"}\n")
+	e.setRole("review", "  review: {executor: claude-code, model: claude-opus-5-5, effort: xhigh}\n")
+	e.run("git", "commit", "-qm", "mixed lineup")
+	e.approve()
+	e.credentials()
+	writeFile(t, filepath.Join(e.home, ".kogen", "credentials", "openai-compatible.json"),
+		jsonText(map[string]any{"provider": "openai-compatible", "api_key": key, "origin": srv.URL}), 0600)
+
+	f := newLineupExec(t)
+	f.review = func(_ int, root string, _ executor.Input, _ executor.Task) (executor.RoundResult, error) {
+		lineupWriteApp(t, root, "repaired\n")
+		return executor.RoundResult{Structured: verdictJSON("approve")}, nil
+	}
+	start := e.head()
+	a := e.build(withLineup(f), func(in *Input) { in.Client.HTTP = srv.Client() })
+	if a.exit != 0 || a.err != nil {
+		t.Fatalf("mixed Build: exit %d err %v\n%s", a.exit, a.err, a.shown())
+	}
+	lineupSummaryReport(t, start, e, a.out.String()+a.errs.String(), key, srv.URL, route)
+}

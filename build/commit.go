@@ -120,6 +120,8 @@ func (b *Attempt) commitApproved(ctx context.Context, ap Approved, restart bool)
 		b.s.Puts(fmt.Sprintf("already present %s at HEAD %s (Build %s)", b.Slug, commit, b.Run.ID))
 	} else {
 		b.s.Puts(fmt.Sprintf("landed %s %s (Build %s)", b.Slug, short(commit), b.Run.ID))
+		b.s.Puts("  build model: " + roleIdentity(b.Config.Models["build"]))
+		b.s.Puts("  review model: " + roleIdentity(b.Config.Models["review"]))
 	}
 	b.s.Puts("  checks: " + pass.ChecksLine())
 	for _, line := range b.comparisonLines() {
@@ -144,6 +146,15 @@ func (b *Attempt) commitApproved(ctx context.Context, ap Approved, restart bool)
 	}
 	b.putSpend()
 	return false, nil
+}
+
+// roleIdentity names one effective configured role in the landed summary: its provider or
+// external executor, model and effort only, never its endpoint or credentials.
+func roleIdentity(r project.Role) string {
+	if r.External() {
+		return "external " + r.Executor + "/" + r.Model + " (" + r.Effort + ")"
+	}
+	return r.Provider + "/" + r.Model + " (" + r.Effort + ")"
 }
 
 // maxRepairedPaths is how many repaired paths the landed summary names.
