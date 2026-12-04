@@ -429,8 +429,8 @@ func TestClaudeLineupReviewMaterialDelivery(t *testing.T) {
 		}
 		a := e.build(withLineup(f))
 		wantStop(t, a, "candidate/review_invalid")
-		eq(t, "fresh sessions", len(f.starts[executor.RoleReview]), 2)
-		eq(t, "automatic retry", len(eventsNamed(e.events(e.onlyRun()), "review_retry")), 1)
+		eq(t, "fresh sessions", len(f.starts[executor.RoleReview]), 4)
+		eq(t, "automatic retry", len(eventsNamed(e.events(e.onlyRun()), "review_retry")), 3)
 		raw, _ := os.ReadFile(filepath.Join(e.runPath(e.onlyRun(), "executor-review"), "review-1-material.json"))
 		if !strings.Contains(string(raw), `"delivered": false`) {
 			t.Fatalf("%s", raw)

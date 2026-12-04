@@ -156,8 +156,8 @@ type State struct {
 	// session, rounds and usage, separate from the builder's. Nil for the native reviewer.
 	ReviewExecutor *ExecutorState `json:"review_executor,omitempty"`
 	// ReviewRetry is the durable lineage of independent reviews that ended without a valid
-	// verdict for one exact green tree, and whether that tree's one automatic fresh review is
-	// spent. Absent until a review ends invalid, so other checkpoints keep their bytes.
+	// verdict for one exact green tree, and whether an automatic fresh review of that tree was
+	// started. Absent until a review ends invalid, so other checkpoints keep their bytes.
 	ReviewRetry *ReviewRetry `json:"review_retry,omitempty"`
 	// CheckBaseline is the result of every configured check, in configured order, on the
 	// unchanged tree before the builder edited anything (AUT-5): diagnostic evidence kept
@@ -173,9 +173,10 @@ type State struct {
 	StudioRules *StudioRules `json:"studio_rules,omitempty"`
 }
 
-// ReviewRetry belongs to one exact green candidate tree. Automatic is true once the single
-// automatic fresh review of that tree was started: an interruption, a resume or a later
-// explicit review-only resume never resets it.
+// ReviewRetry belongs to one exact green candidate tree. Automatic is true once an automatic
+// fresh review of that tree was started: an interruption, a resume or a later explicit
+// review-only resume never resets it. The allowance for further automatic fresh reviews is the
+// number of invalid reviews recorded for the tree: another follows while fewer than three.
 type ReviewRetry struct {
 	Tree      string          `json:"tree"`
 	Automatic bool            `json:"automatic"`

@@ -17,7 +17,7 @@ import (
 	"github.com/KogenAI/kogen-verification/verify"
 )
 
-// Tests of the single fresh review after any verdictless end (Intent k-reviewretry2): the real
+// Tests of fresh reviews after any verdictless end: the real
 // Build entry, real temporary Git and the scripted provider.
 
 // filler is a reviewer call whose long replayed arguments fill the working window.
@@ -163,9 +163,9 @@ func verdictless(reason string, calls *int) *scriptedReviewer {
 	}}
 }
 
-// TestKReviewRetry2AnyEnd: every verdictless ending shares the one-fresh-review gate, whatever
-// its reason (no allowlist): the second failure stops review_invalid after exactly one automatic
-// retry, and each explicit resume starts exactly one further review.
+// TestKReviewRetry2AnyEnd: every verdictless ending shares the three-fresh-review gate, whatever
+// its reason (no allowlist): the fourth failure stops review_invalid after exactly three automatic
+// retries, and each explicit resume starts exactly one further review.
 func TestKReviewRetry2AnyEnd(t *testing.T) {
 	t.Parallel()
 	for _, reason := range []string{
@@ -182,16 +182,20 @@ func TestKReviewRetry2AnyEnd(t *testing.T) {
 			a := e.build(func(in *Input) { in.Reviewer = rev })
 			wantStop(t, a, "candidate/review_invalid")
 			id := e.onlyRun()
-			eq(t, "reviews started: the first and one automatic retry", reviews, 2)
+			eq(t, "reviews started: the first and three automatic retries", reviews, 4)
 			retries := eventsNamed(e.events(id), "review_retry")
-			eq(t, "automatic retry events", len(retries), 1)
-			eq(t, "retry kind", retries[0]["kind"], any("automatic"))
-			eq(t, "retry from", retries[0]["from_review"], any(float64(1)))
-			eq(t, "retry to", retries[0]["review"], any(float64(2)))
+			eq(t, "automatic retry events", len(retries), 3)
+			for i, rt := range retries {
+				eq(t, "retry kind", rt["kind"], any("automatic"))
+				eq(t, "retry from", rt["from_review"], any(float64(i+1)))
+				eq(t, "retry to", rt["review"], any(float64(i+2)))
+			}
 			only := eventsNamed(e.events(id), "review_only")
-			eq(t, "review-only events", len(only), 2)
-			eq(t, "first next", only[0]["next"], any("automatic"))
-			eq(t, "second next", only[1]["next"], any("stop"))
+			eq(t, "review-only events", len(only), 4)
+			for _, o := range only[:3] {
+				eq(t, "next", o["next"], any("automatic"))
+			}
+			eq(t, "last next", only[3]["next"], any("stop"))
 			eq(t, "stage", e.checkpointStage(id), StageReviewOnly)
 			eq(t, "builder requests", f.count(), 1)
 			eq(t, "head", e.head(), start)
@@ -200,7 +204,7 @@ func TestKReviewRetry2AnyEnd(t *testing.T) {
 			again := verdictless(reason, &reviews)
 			r := e.resume(id, func(in *ResumeInput) { in.Reviewer = again })
 			wantStop(t, r, "candidate/review_invalid")
-			eq(t, "one further review per resume", reviews, 3)
+			eq(t, "one further review per resume", reviews, 5)
 			second := e.runNotIn(id)
 			eq(t, "no automatic retry restored", len(eventsNamed(e.events(second), "review_retry")), 1)
 			eq(t, "resume kind", eventsNamed(e.events(second), "review_retry")[0]["kind"], any("resume"))
@@ -212,7 +216,7 @@ func TestKReviewRetry2AnyEnd(t *testing.T) {
 			if r.exit != 0 {
 				t.Fatalf("exit %d\n%s", r.exit, r.shown())
 			}
-			eq(t, "one further review", reviews, 4)
+			eq(t, "one further review", reviews, 6)
 			eq(t, "commits", e.commitsSince(start), "1")
 			eq(t, "builder requests", f.count(), 1)
 			eq(t, "committed", e.gitOut("show", "HEAD:app.txt"), "candidate")
@@ -317,27 +321,27 @@ func TestKReviewRetry2DiscardEdits(t *testing.T) {
 		eq(t, "reviews", e.result(id)["reviews"], any(float64(2)))
 	})
 
-	t.Run("a second failure stops with a review-only checkpoint and the edits left in place", func(t *testing.T) {
+	t.Run("the fourth failure stops with a review-only checkpoint and the edits left in place", func(t *testing.T) {
 		t.Parallel()
 		e := newEnv(t)
 		f := e.prov
 		f.then(landScript(f)...)
-		// Review 2 edits as well and fails as well: the allowance is spent and nothing more is
+		// Review 4 edits as well and fails as well: the allowance is spent and nothing more is
 		// discarded or started; the green candidate is a review-only checkpoint.
-		f.then(prose("a"), prose("b"), edits(f), prose("c"), prose("d"))
+		f.then(prose("a"), prose("b"), prose("c"), prose("d"), prose("e"), prose("f"), edits(f), prose("g"), prose("h"))
 		start := e.head()
 		a := e.reviewed()
 		wantStop(t, a, "candidate/review_invalid")
 		id := e.onlyRun()
-		eq(t, "review requests", len(f.reviewRequests()), 5)
+		eq(t, "review requests", len(f.reviewRequests()), 9)
 		eq(t, "discard events", len(eventsNamed(e.events(id), "review_edits_discarded")), 0)
-		eq(t, "retry events", len(eventsNamed(e.events(id), "review_retry")), 1)
+		eq(t, "retry events", len(eventsNamed(e.events(id), "review_retry")), 3)
 		only := eventsNamed(e.events(id), "review_only")
 		last := only[len(only)-1]
 		eq(t, "last review-only", last["eligible"], any(true))
 		eq(t, "last next", last["next"], any("stop"))
 		eq(t, "stage", e.checkpointStage(id), StageReviewOnly)
-		eq(t, "the second reviewer's edit is left in place", e.read("app.txt"), "reviewer edit\n")
+		eq(t, "the fourth reviewer's edit is left in place", e.read("app.txt"), "reviewer edit\n")
 		eq(t, "head", e.head(), start)
 
 		// An explicit resume discards the edits and starts one fresh review of the green tree.
@@ -346,8 +350,8 @@ func TestKReviewRetry2DiscardEdits(t *testing.T) {
 		if r.exit != 0 {
 			t.Fatalf("resume exit %d\n%s", r.exit, r.shown())
 		}
-		contains(t, "stdout", r.shown(), "discarded review 2's uncommitted edits, which are not part of that green candidate:")
-		eq(t, "review requests", len(f.reviewRequests()), 6)
+		contains(t, "stdout", r.shown(), "discarded review 4's uncommitted edits, which are not part of that green candidate:")
+		eq(t, "review requests", len(f.reviewRequests()), 10)
 		child := ""
 		for _, other := range e.runIDs() {
 			if other != id {
@@ -356,7 +360,7 @@ func TestKReviewRetry2DiscardEdits(t *testing.T) {
 		}
 		discarded := eventsNamed(e.events(child), "review_edits_discarded")
 		eq(t, "discard events", len(discarded), 1)
-		eq(t, "discarded review", discarded[0]["review"], any(float64(2)))
+		eq(t, "discarded review", discarded[0]["review"], any(float64(4)))
 		eq(t, "committed app.txt", e.gitOut("show", "HEAD:app.txt"), "candidate")
 		eq(t, "passes: no completed check was rerun", e.result(child)["passes"], any(float64(1)))
 	})

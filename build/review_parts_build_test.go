@@ -222,7 +222,7 @@ func TestReviewInPartsRepairIsVerifiedBeforeTheNextPart(t *testing.T) {
 	}
 }
 
-// A part that ends without a valid verdict ends the whole review: the one automatic fresh review
+// A part that ends without a valid verdict ends the whole review: an automatic fresh review
 // starts the part sequence again from part 1, as a new review number.
 func TestReviewInPartsVerdictlessPartRestartsFromPartOne(t *testing.T) {
 	t.Parallel()

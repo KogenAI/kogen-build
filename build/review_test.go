@@ -351,8 +351,8 @@ func TestOneInvalidVerdictIsSentBackAndASecondEndsTheBuild(t *testing.T) {
 		f := e.prov
 		f.then(landScript(f)...)
 		say := sse(map[string]any{"type": "message", "id": "msg-1", "role": "assistant", "content": []any{map[string]any{"type": "output_text", "text": "All good."}}})
-		// Two replies end review 1; its one automatic fresh review (tested elsewhere) says the same.
-		f.then(say, say, say, say)
+		// Two replies end each review; its three automatic fresh reviews (tested elsewhere) say the same.
+		f.then(say, say, say, say, say, say, say, say)
 		start := e.head()
 		a := e.reviewed()
 		eq(t, "exit", a.exit, 1)
@@ -362,10 +362,10 @@ func TestOneInvalidVerdictIsSentBackAndASecondEndsTheBuild(t *testing.T) {
 		contains(t, "stdout", out, "  still failing: review\n")
 		eq(t, "head", e.head(), start)
 		reqs := f.reviewRequests()
-		eq(t, "review requests", len(reqs), 4)
+		eq(t, "review requests", len(reqs), 8)
 		contains(t, "retry", requestText(reqs[1]), "Not a valid verdict: the review ended without calling submit_review. Call submit_review.")
 		eq(t, "outcome", e.result(id)["outcome"], any("review_invalid"))
-		eq(t, "reviews", e.result(id)["reviews"], any(float64(2)))
+		eq(t, "reviews", e.result(id)["reviews"], any(float64(4)))
 		stop := e.result(id)["terminal_stop"].(map[string]any)
 		eq(t, "repair decision", stop["repair"], any(map[string]any{"disposition": "handed_off", "reason": "no_valid_verdict"}))
 		eq(t, "checkpoint", stop["resume_checkpoint"], any(map[string]any{"run_id": id, "stage": "review_only"}))

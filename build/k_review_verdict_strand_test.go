@@ -280,7 +280,7 @@ func strandReset(t *testing.T, readAll, wantUnread bool) {
 // observed and green trees and the changed paths; substantive verdicts are not verdictless.
 func TestKReviewVerdictStrandSafety(t *testing.T) {
 	t.Parallel()
-	// stopWith runs two verdictless reviews in this process; second is review 2's first turn,
+	// stopWith runs four verdictless reviews in this process; second is review 4's first turn,
 	// which may touch the checkout.
 	stopWith := func(t *testing.T, first, second func(f *fakeProvider) handler) (*env, string, string) {
 		e := newEnv(t)
@@ -290,10 +290,12 @@ func TestKReviewVerdictStrandSafety(t *testing.T) {
 			f.then(first(f))
 		}
 		f.then(prose("a"), prose("b"))
+		f.then(prose("c"), prose("d"))
+		f.then(prose("e"), prose("f"))
 		if second != nil {
 			f.then(second(f))
 		}
-		f.then(prose("c"), prose("d"))
+		f.then(prose("g"), prose("h"))
 		start := e.head()
 		a := e.reviewed()
 		wantStop(t, a, "candidate/review_invalid")
@@ -308,8 +310,8 @@ func TestKReviewVerdictStrandSafety(t *testing.T) {
 		t.Parallel()
 		e, id, _ := stopWith(t, strandEdits, nil)
 		only := eventsNamed(e.events(id), "review_only")
-		eq(t, "review-only events", len(only), 2)
-		eq(t, "second eligible: the unchanged second reviewer caused no false drift", only[1]["eligible"], any(true))
+		eq(t, "review-only events", len(only), 4)
+		eq(t, "last eligible: the unchanged later reviewers caused no false drift", only[3]["eligible"], any(true))
 		eq(t, "discard events", len(eventsNamed(e.events(id), "review_edits_discarded")), 1)
 		eq(t, "stage", e.checkpointStage(id), StageReviewOnly)
 		eq(t, "candidate", e.read("app.txt"), "candidate\n")
@@ -366,7 +368,7 @@ func TestKReviewVerdictStrandSafety(t *testing.T) {
 		if r.exit != 0 {
 			t.Fatalf("resume exit %d\n%s", r.exit, r.shown())
 		}
-		contains(t, "stdout", r.shown(), "discarded review 2's uncommitted edits, which are not part of that green candidate: app.txt")
+		contains(t, "stdout", r.shown(), "discarded review 4's uncommitted edits, which are not part of that green candidate: app.txt")
 		eq(t, "committed app.txt", e.gitOut("show", "HEAD:app.txt"), "candidate")
 	})
 
@@ -470,12 +472,12 @@ func TestKReviewVerdictStrandSafety(t *testing.T) {
 		f = e.prov
 		f.then(landScript(f)...)
 		bad := finding("blocking", "An approve verdict cannot contain a blocking finding.")
-		f.then(submit(f, "approve", bad), submit(f, "approve", bad), prose("a"), prose("b"))
+		f.then(submit(f, "approve", bad), submit(f, "approve", bad), prose("a"), prose("b"), prose("c"), prose("d"), prose("e"), prose("f"))
 		wantStop(t, e.reviewed(), "candidate/review_invalid")
 		id = e.onlyRun()
 		verdicts := e.reviewVerdicts(id)
 		eq(t, "review 1 reason", verdicts[0]["reason"], any("rejected_verdict_exhausted"))
 		eq(t, "review 1 counters", counters(verdicts[0]), [2]float64{1, 0})
-		eq(t, "review requests", len(f.reviewRequests()), 4)
+		eq(t, "review requests", len(f.reviewRequests()), 8)
 	})
 }

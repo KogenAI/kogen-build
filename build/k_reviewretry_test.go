@@ -47,9 +47,9 @@ func counters(ev map[string]any) [2]float64 {
 }
 
 // TestKReviewRetryFreshConversation: a review that ends without a valid verdict, prose-only or
-// rejected, gets exactly one fresh same-kind review of the unchanged green candidate, numbered
-// as the next review, with the same material and rules and nothing of the invalid conversation
-// or the builder's.
+// rejected, gets a fresh same-kind review of the unchanged green candidate, numbered as the next
+// review, with the same material and rules and nothing of the invalid conversation or the
+// builder's.
 func TestKReviewRetryFreshConversation(t *testing.T) {
 	t.Parallel()
 	bad := finding("blocking", "An approve verdict cannot contain a blocking finding.")
@@ -125,7 +125,7 @@ func TestKReviewRetryFreshConversation(t *testing.T) {
 			approved := e.jsonFile(e.runPath(id, "review-2.json"))
 			eq(t, "review-2 verdict", approved["verdict"], any("approve"))
 			eq(t, "review-2 tree", approved["tree"], any(e.gitOut("rev-parse", "HEAD^{tree}")))
-			// The durable lineage names review 1 and the spent automatic retry.
+			// The durable lineage names review 1 and the started automatic retry.
 			_, state := e.checkpoint(id)
 			rr, _ := state["review_retry"].(map[string]any)
 			if rr == nil || rr["automatic"] != true || rr["tree"] != e.gitOut("rev-parse", "HEAD^{tree}") {
@@ -301,14 +301,18 @@ func TestKReviewRetrySeparateAllowances(t *testing.T) {
 			reason string
 			want   [2]float64
 		}
-		// A Build holds two verdictless reviews (the first and its one fresh retry): each pair
-		// of cases below is one Build, review 1 then review 2.
-		for name, pair := range map[string][2]ending{
+		// A Build holds four verdictless reviews (the first and its three fresh retries): each
+		// case below is one Build, reviews 1 to 4.
+		for name, endings := range map[string][]ending{
 			"second rejected verdict, then second prose-only turn": {
+				{[]func(*fakeProvider) handler{rejected, rejected}, "rejected_verdict_exhausted", [2]float64{1, 0}},
+				{[]func(*fakeProvider) handler{say, say}, "no_tool_reminder_exhausted", [2]float64{0, 1}},
 				{[]func(*fakeProvider) handler{rejected, rejected}, "rejected_verdict_exhausted", [2]float64{1, 0}},
 				{[]func(*fakeProvider) handler{say, say}, "no_tool_reminder_exhausted", [2]float64{0, 1}},
 			},
 			"rejected then prose then prose, and prose then rejected then rejected": {
+				{[]func(*fakeProvider) handler{rejected, say, say}, "no_tool_reminder_exhausted", [2]float64{1, 1}},
+				{[]func(*fakeProvider) handler{say, rejected, rejected}, "rejected_verdict_exhausted", [2]float64{1, 1}},
 				{[]func(*fakeProvider) handler{rejected, say, say}, "no_tool_reminder_exhausted", [2]float64{1, 1}},
 				{[]func(*fakeProvider) handler{say, rejected, rejected}, "rejected_verdict_exhausted", [2]float64{1, 1}},
 			},
@@ -319,7 +323,7 @@ func TestKReviewRetrySeparateAllowances(t *testing.T) {
 				f := e.prov
 				f.then(landScript(f)...)
 				total := 0
-				for _, end := range pair {
+				for _, end := range endings {
 					for _, step := range end.script {
 						f.then(step(f))
 						total++
@@ -329,8 +333,8 @@ func TestKReviewRetrySeparateAllowances(t *testing.T) {
 				wantStop(t, a, "candidate/review_invalid")
 				id := e.onlyRun()
 				verdicts := e.reviewVerdicts(id)
-				eq(t, "review events", len(verdicts), 2)
-				for i, end := range pair {
+				eq(t, "review events", len(verdicts), 4)
+				for i, end := range endings {
 					eq(t, "reason of review "+itoa(i+1), verdicts[i]["reason"], any(end.reason))
 					eq(t, "counters of review "+itoa(i+1), counters(verdicts[i]), end.want)
 				}

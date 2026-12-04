@@ -37,12 +37,12 @@ func (e *env) checkpointStage(id string) string {
 	return s
 }
 
-// stopNatively builds until two reviews ended without a verdict, in this process.
+// stopNatively builds until four reviews ended without a verdict, in this process.
 func (e *env) stopNatively() (string, *attempt) {
 	e.t.Helper()
 	f := e.prov
 	f.then(landScript(f)...)
-	f.then(prose("a"), prose("b"), prose("c"), prose("d"))
+	f.then(prose("a"), prose("b"), prose("c"), prose("d"), prose("e"), prose("f"), prose("g"), prose("h"))
 	a := e.reviewed()
 	wantStop(e.t, a, "candidate/review_invalid")
 	return e.onlyRun(), a
@@ -84,12 +84,13 @@ func TestKReviewRetrySafetyBoundaries(t *testing.T) {
 		eq(t, "interrupted request was the reminder", reqs[3]["tool_choice"], any(forcedSubmit))
 
 		// The resumed request is still the reminder; one more prose turn spends the no-tool
-		// allowance of review 2 and, the automatic retry being spent, no review 3 starts.
-		f.replace(prose("again"))
+		// allowance of review 2. Only one invalid review is recorded for this tree, so two more
+		// automatic fresh reviews (3 and 4) follow before the allowance is spent and the Build stops.
+		f.replace(prose("again"), prose("e"), prose("f"), prose("g"), prose("h"))
 		r := e.resumeReviewed(id)
 		wantStop(t, r, "candidate/review_invalid")
 		reqs = f.reviewRequests()
-		eq(t, "review requests: no review 3", len(reqs), 5)
+		eq(t, "review requests: reviews 2, 3 and 4", len(reqs), 9)
 		eq(t, "resumed request", reqs[4]["tool_choice"], any(forcedSubmit))
 		resumed := e.runIDs()
 		var second string
@@ -100,13 +101,18 @@ func TestKReviewRetrySafetyBoundaries(t *testing.T) {
 		}
 		eq(t, "stage", e.checkpointStage(second), "review_only")
 		verdicts := e.reviewVerdicts(second)
-		eq(t, "invalid event", len(verdicts), 1)
+		eq(t, "invalid events", len(verdicts), 3)
 		eq(t, "review", verdicts[0]["review"], any(float64(2)))
 		eq(t, "counters", counters(verdicts[0]), [2]float64{0, 1})
-		eq(t, "reviews", e.result(second)["reviews"], any(float64(2)))
+		retries := eventsNamed(e.events(second), "review_retry")
+		eq(t, "automatic retries after the resume", len(retries), 2)
+		for _, rt := range retries {
+			eq(t, "retry kind", rt["kind"], any("automatic"))
+		}
+		eq(t, "reviews", e.result(second)["reviews"], any(float64(4)))
 	})
 
-	t.Run("a reviewer that used edit tools without changing anything still gets its one fresh review", func(t *testing.T) {
+	t.Run("a reviewer that used edit tools without changing anything still gets a fresh review", func(t *testing.T) {
 		t.Parallel()
 		e := newEnv(t)
 		f := e.prov
@@ -255,8 +261,8 @@ func TestKReviewRetrySafetyBoundaries(t *testing.T) {
 		f.then(landScript(f)...)
 		x := newLineupExec(t)
 		x.review = func(n int, root string, in executor.Input, task executor.Task) (executor.RoundResult, error) {
-			// Every round of the first two sessions is invalid; the explicit resume's session approves.
-			if len(x.starts[executor.RoleReview]) >= 3 {
+			// Every round of the first four sessions is invalid; the explicit resume's session approves.
+			if len(x.starts[executor.RoleReview]) >= 5 {
 				return executor.RoundResult{Structured: verdictJSON("approve"), Usage: harnessUsage(10, 5, 2, 0.01)}, nil
 			}
 			return executor.RoundResult{Structured: verdictJSON("approve", blockingFinding), Usage: harnessUsage(10, 5, 2, 0.01)}, nil
@@ -265,14 +271,14 @@ func TestKReviewRetrySafetyBoundaries(t *testing.T) {
 		a := e.build(withLineup(x))
 		wantStop(t, a, "candidate/review_invalid")
 		id := e.onlyRun()
-		eq(t, "sessions", len(x.starts[executor.RoleReview]), 2)
+		eq(t, "sessions", len(x.starts[executor.RoleReview]), 4)
 		tasks := x.starts[executor.RoleReview]
 		eq(t, "same material and rules", tasks[1].Brief, tasks[0].Brief)
 		eq(t, "same model", []string{tasks[1].Model, tasks[1].Effort}, []string{tasks[0].Model, tasks[0].Effort})
 		eq(t, "stage", e.checkpointStage(id), StageReviewOnly)
 		// Each review's retained material was delivered in its own completed session round.
 		dir := filepath.Join(e.root, ".kogen/local/runs", id, "executor-review")
-		for _, n := range []string{"1", "2"} {
+		for _, n := range []string{"1", "2", "3", "4"} {
 			m := e.jsonFile(filepath.Join(dir, "review-"+n+"-material.json"))
 			eq(t, "review "+n+" delivered", m["delivered"], any(true))
 		}
@@ -288,7 +294,7 @@ func TestKReviewRetrySafetyBoundaries(t *testing.T) {
 			eq(t, "external mode", ev["mode"], any("text_fallback"))
 			eq(t, "external executor", ev["executor"], any("claude-code"))
 		}
-		if len(eventsNamed(e.events(id), "review_tool_choice")) != 2 {
+		if len(eventsNamed(e.events(id), "review_tool_choice")) != 4 {
 			t.Fatal("each external session's correction is logged")
 		}
 		contains(t, "text correction", x.rounds(executor.RoleReview)[1].Feedback, "Not a valid verdict:")
@@ -298,7 +304,7 @@ func TestKReviewRetrySafetyBoundaries(t *testing.T) {
 		if r.exit != 0 {
 			t.Fatalf("resume exit %d\n%s", r.exit, r.shown())
 		}
-		eq(t, "sessions", len(x.starts[executor.RoleReview]), 3)
+		eq(t, "sessions", len(x.starts[executor.RoleReview]), 5)
 		eq(t, "commits", e.commitsSince(start), "1")
 		eq(t, "committed", e.gitOut("show", "HEAD:app.txt"), "candidate")
 		eq(t, "builder rounds", len(x.rounds(executor.RoleBuild)), 0)
@@ -309,9 +315,9 @@ func TestKReviewRetrySafetyBoundaries(t *testing.T) {
 			}
 		}
 		res := e.result(second)
-		eq(t, "reviews", res["reviews"], any(float64(3)))
+		eq(t, "reviews", res["reviews"], any(float64(5)))
 		usage := res["review_executor"].(map[string]any)["usage"].(map[string]any)
-		eq(t, "cumulative known reviewer usage", usage["input"], any(float64(50)))
+		eq(t, "cumulative known reviewer usage", usage["input"], any(float64(90)))
 	})
 
 	t.Run("no limit, timeout or option was raised", func(t *testing.T) {

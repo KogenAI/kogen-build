@@ -17,8 +17,8 @@ import (
 )
 
 // An independent review that ends without a valid verdict must not strand a green candidate
-// that nothing is wrong with. For the exact verified tree there is one automatic fresh review
-// (a new conversation of the same kind with the same material and rules, numbered as the next
+// that nothing is wrong with. For the exact verified tree there are up to three automatic fresh reviews
+// (each a new conversation of the same kind with the same material and rules, numbered as the next
 // review), and after that allowance is spent an explicit `kogen intent resume` of the
 // review-only checkpoint starts one more fresh review per resume. Neither reuses the invalid
 // conversation, replays the builder, or reruns completed verification. A substantive blocker
@@ -26,7 +26,7 @@ import (
 // whatever its reason, native or external reviewer. The green candidate is the base of the
 // review session: the complete green pass it was started from, which stays the same through the
 // session's repairs. A reviewer that edited the checkout without committing is no obstacle: at
-// the automatic retry its uncommitted edits are discarded (and logged) so that the fresh review
+// each automatic retry its uncommitted edits are discarded (and logged) so that the fresh review
 // starts from the exact green candidate tree; at the review-only stop they are left in place
 // and an explicit resume discards and logs them before its fresh review.
 
@@ -54,10 +54,10 @@ func (b *Attempt) takeInvalid(err error) *invalidReview {
 
 // reviewWithRetry runs first, the Build's ordinary review (or the resume of a saved one), and
 // handles a review that ended without a valid verdict. At a safe boundary of a green candidate
-// (the base of the review) the review-only checkpoint is saved; if the candidate's one automatic
-// retry is still unspent and the review had not repaired, it is recorded as spent first, the
-// reviewer's edits are discarded and a fresh review follows at once. Any other ending, and an
-// invalid review at an unsafe boundary, is returned unchanged.
+// (the base of the review) the review-only checkpoint is saved; if fewer than three invalid reviews
+// of this green tree are already recorded and the review had not repaired, the invalid review is
+// recorded first, the reviewer's edits are discarded and a fresh review follows at once. Any
+// other ending, and an invalid review at an unsafe boundary, is returned unchanged.
 func (b *Attempt) reviewWithRetry(ctx context.Context, first func() (Approved, error)) (Approved, error) {
 	run := first
 	for {
@@ -72,7 +72,7 @@ func (b *Attempt) reviewWithRetry(ctx context.Context, first func() (Approved, e
 		}
 		inv.Base = invalidBase(inv)
 		automatic := inv.Base != nil && !inv.Repaired &&
-			(b.ReviewRetry == nil || b.ReviewRetry.Tree != inv.Base.Tree || !b.ReviewRetry.Automatic)
+			(b.ReviewRetry == nil || b.ReviewRetry.Tree != inv.Base.Tree || len(b.ReviewRetry.Invalid) < 3)
 		if why := b.reviewOnlyBlocked(inv, automatic); why != "" {
 			b.Run.Event(map[string]any{"event": "review_only", "review": inv.Review, "eligible": false, "why": why})
 			b.forcedReviewDiagnostic(inv, false)
@@ -103,7 +103,7 @@ func (b *Attempt) reviewWithRetry(ctx context.Context, first func() (Approved, e
 		b.Run.Event(map[string]any{
 			"event": "review_retry", "kind": "automatic", "from_review": inv.Review, "review": inv.Review + 1, "tree": pass.Tree,
 		})
-		b.s.Progress(fmt.Sprintf("kogen: review %d ended without a valid verdict; starting one fresh review of the unchanged candidate", inv.Review))
+		b.s.Progress(fmt.Sprintf("kogen: review %d ended without a valid verdict; starting a fresh review of the unchanged candidate", inv.Review))
 		run = func() (Approved, error) { return b.deps.reviewer().Review(ctx, b, pass) }
 	}
 }
@@ -268,8 +268,9 @@ func (b *Attempt) reviewOnlyRefusal() (string, error) {
 // reviewOnlyFresh prepares the explicit resume of a review-only checkpoint: after the ordinary
 // custody checks of Resume (and a saved pass that is the green tree of the retry record), the
 // stopped reviewer's uncommitted edits are discarded and logged; the routing then starts one fresh
-// review of the saved green pass, with no builder round and no verification rerun. The automatic
-// retry of this tree is recorded as spent, so a resume never grants another one.
+// review of the saved green pass, with no builder round and no verification rerun. An automatic
+// fresh review of this tree is recorded as started; whether another follows is decided by the
+// number of invalid reviews recorded for the tree.
 func (b *Attempt) reviewOnlyFresh() (verify.Pass, error) {
 	c := b.Continuation
 	pass := *c.Pass

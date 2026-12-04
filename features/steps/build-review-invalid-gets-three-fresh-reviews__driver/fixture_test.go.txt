@@ -1,0 +1,188 @@
+package build
+
+import (
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+)
+
+// Fixture of the build-review-invalid-gets-three-fresh-reviews acceptance: the real Build, the
+// real reviewer and a scripted provider. BRIG_CASE selects the case.
+
+// brigInvalid scripts n reviews that each end without a valid verdict: a prose-only turn, the
+// forced reminder and a second prose-only turn.
+func brigInvalid(n int) []handler { return repeatHandler(prose("No verdict from me."), 2*n) }
+
+func brigGreen(t *testing.T) (*env, *fakeProvider) {
+	t.Helper()
+	e := newEnv(t)
+	f := e.prov
+	f.then(landScript(f)...)
+	return e, f
+}
+
+// brigVerdicts are the review events of the run as "number:verdict".
+func brigVerdicts(e *env, id string) []string {
+	var out []string
+	for _, ev := range e.reviewVerdicts(id) {
+		out = append(out, strings.TrimSuffix(strings.TrimSpace(jsonOf(ev["review"])), ".0")+":"+ev["verdict"].(string))
+	}
+	return out
+}
+
+func brigAutomatic(t *testing.T, e *env, id string) []map[string]any {
+	t.Helper()
+	retries := eventsNamed(e.events(id), "review_retry")
+	for _, r := range retries {
+		eq(t, "retry kind", r["kind"], any("automatic"))
+	}
+	return retries
+}
+
+// brigNoApprovalWithoutValid: an approve only ever comes from a valid review, and an invalid
+// review leaves no review record and no landing.
+func brigNoApprovalWithoutValid(t *testing.T, e *env, id string, start string) {
+	t.Helper()
+	approved := 0
+	for _, ev := range e.reviewVerdicts(id) {
+		n := int(ev["review"].(float64))
+		rec := e.runPath(id, "review-"+jsonOf(n)+".json")
+		switch ev["verdict"] {
+		case "approve":
+			approved++
+			eq(t, "approved review record", e.jsonFile(rec)["verdict"], any("approve"))
+		case "invalid":
+			if _, err := os.Stat(rec); !os.IsNotExist(err) {
+				t.Fatalf("invalid review %d has a review record", n)
+			}
+		}
+	}
+	landed := e.head() != start
+	if landed && approved != 1 {
+		t.Fatalf("the Build landed with %d valid approvals in the log", approved)
+	}
+	if !landed && approved != 0 {
+		t.Fatalf("the Build did not land but the log holds %d approvals", approved)
+	}
+}
+
+func brigContinue(t *testing.T) {
+	e, f := brigGreen(t)
+	f.then(brigInvalid(2)...)
+	f.then(submit(f, "approve", finding("note", "fine")))
+	start := e.head()
+	a := e.reviewed()
+	if a.exit != 0 || a.err != nil {
+		t.Fatalf("the Build did not continue past two invalid reviews: exit %d err %v\n%s", a.exit, a.err, a.shown())
+	}
+	id := e.onlyRun()
+	eq(t, "runs: no resume", len(e.runIDs()), 1)
+	eq(t, "commits", e.commitsSince(start), "1")
+	eq(t, "verdicts", brigVerdicts(e, id), []string{"1:invalid", "2:invalid", "3:approve"})
+	retries := brigAutomatic(t, e, id)
+	eq(t, "retry events", len(retries), 2)
+	eq(t, "retry 1 from", retries[0]["from_review"], any(float64(1)))
+	eq(t, "retry 1 to", retries[0]["review"], any(float64(2)))
+	eq(t, "retry 2 from", retries[1]["from_review"], any(float64(2)))
+	eq(t, "retry 2 to", retries[1]["review"], any(float64(3)))
+	eq(t, "committed", e.gitOut("show", "HEAD:app.txt"), "candidate")
+	brigNoApprovalWithoutValid(t, e, id, start)
+}
+
+func brigBounded(t *testing.T) {
+	e, f := brigGreen(t)
+	f.then(brigInvalid(4)...)
+	start := e.head()
+	a := e.reviewed()
+	wantStop(t, a, "candidate/review_invalid")
+	id := e.onlyRun()
+	eq(t, "review requests: four reviews, none more", len(f.reviewRequests()), 8)
+	eq(t, "verdicts", brigVerdicts(e, id), []string{"1:invalid", "2:invalid", "3:invalid", "4:invalid"})
+	eq(t, "automatic retries", len(brigAutomatic(t, e, id)), 3)
+	only := eventsNamed(e.events(id), "review_only")
+	eq(t, "review-only events", len(only), 4)
+	last := only[len(only)-1]
+	eq(t, "last review-only eligible", last["eligible"], any(true))
+	eq(t, "last review-only next", last["next"], any("stop"))
+	eq(t, "stage", e.checkpointStage(id), StageReviewOnly)
+	_, state := e.checkpoint(id)
+	rr, _ := state["review_retry"].(map[string]any)
+	if rr == nil {
+		t.Fatal("no review_retry lineage in the checkpoint")
+	}
+	eq(t, "invalid entries", len(rr["invalid"].([]any)), 4)
+	eq(t, "head", e.head(), start)
+	brigNoApprovalWithoutValid(t, e, id, start)
+}
+
+func brigChanges(t *testing.T) {
+	e, f := brigGreen(t)
+	f.then(brigInvalid(1)...)
+	f.then(submit(f, "changes", finding("blocking", "app.txt is wrong")))
+	start := e.head()
+	a := e.reviewed()
+	wantStop(t, a, "candidate/review_blocked")
+	id := e.onlyRun()
+	eq(t, "review requests: no review after the changes verdict", len(f.reviewRequests()), 3)
+	eq(t, "verdicts", brigVerdicts(e, id), []string{"1:invalid", "2:changes"})
+	eq(t, "outcome", e.result(id)["outcome"], any("review_blocked"))
+	eq(t, "automatic retries", len(brigAutomatic(t, e, id)), 1)
+	eq(t, "review-only events", len(eventsNamed(e.events(id), "review_only")), 1)
+	eq(t, "head", e.head(), start)
+	brigNoApprovalWithoutValid(t, e, id, start)
+}
+
+func brigDiscard(t *testing.T) {
+	e, f := brigGreen(t)
+	edits := func() handler {
+		return f.calls("write_file", map[string]any{"path": "app.txt", "content": "reviewer edit\n"},
+			"shell", map[string]any{"command": "rm README.md && printf 'reviewer-added-note\\n' > notes.txt"})
+	}
+	var seen [3]map[string]string
+	f.then(edits(), prose("a"), prose("b"))
+	for i := 0; i < 2; i++ {
+		f.then(checkoutSeenBy(e, &seen[i], edits()), prose("a"), prose("b"))
+	}
+	f.then(checkoutSeenBy(e, &seen[2], submit(f, "approve", finding("note", "fine"))))
+	start := e.head()
+	a := e.reviewed()
+	if a.exit != 0 || a.err != nil {
+		t.Fatalf("exit %d err %v\n%s", a.exit, a.err, a.shown())
+	}
+	id := e.onlyRun()
+	green := map[string]string{"app.txt": "candidate\n", "README.md": "# Fixture project\n"}
+	for i, s := range seen {
+		eq(t, "checkout when review "+jsonOf(i+2)+" began", s, green)
+	}
+	discarded := eventsNamed(e.events(id), "review_edits_discarded")
+	eq(t, "discard events: one before each fresh review", len(discarded), 3)
+	tree := e.gitOut("rev-parse", "HEAD^{tree}")
+	for i, d := range discarded {
+		eq(t, "discarded review", d["review"], any(float64(i+1)))
+		eq(t, "discard restores the green tree", d["tree"], any(tree))
+	}
+	eq(t, "verdicts", brigVerdicts(e, id), []string{"1:invalid", "2:invalid", "3:invalid", "4:approve"})
+	eq(t, "automatic retries", len(brigAutomatic(t, e, id)), 3)
+	eq(t, "committed app.txt", e.gitOut("show", "HEAD:app.txt"), "candidate")
+	if _, err := os.Stat(filepath.Join(e.root, "notes.txt")); !os.IsNotExist(err) {
+		t.Fatal("the reviewer's added file survived")
+	}
+	brigNoApprovalWithoutValid(t, e, id, start)
+}
+
+func TestBRIG(t *testing.T) {
+	cases := map[string]func(*testing.T){"continue": brigContinue, "bounded": brigBounded, "changes": brigChanges, "discard": brigDiscard}
+	name := os.Getenv("BRIG_CASE")
+	if name == "approval" {
+		for n, c := range cases {
+			t.Run(n, func(t *testing.T) { t.Parallel(); c(t) })
+		}
+		return
+	}
+	c, ok := cases[name]
+	if !ok {
+		t.Fatalf("unknown BRIG_CASE %q", name)
+	}
+	c(t)
+}
