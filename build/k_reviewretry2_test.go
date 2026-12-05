@@ -254,9 +254,9 @@ func checkoutSeenBy(e *env, seen *map[string]string, h handler) handler {
 }
 
 // TestKReviewRetry2DiscardEdits: a review-and-fix reviewer that edited the checkout (tracked
-// modification, tracked deletion, an addition) and ended without a verdict gets one fresh review
-// that starts from the exact green candidate tree: the edits are discarded, logged and never
-// seen by review 2. A reviewer that committed its change is not eligible and nothing is undone.
+// modification, tracked deletion, an addition) and ended without a verdict keeps its exact
+// candidate: the retained repair is verified green and one fresh review judges that very tree,
+// which is what lands. A reviewer that committed its change is not eligible and nothing is undone.
 func TestKReviewRetry2DiscardEdits(t *testing.T) {
 	t.Parallel()
 	edits := func(f *fakeProvider) handler {
@@ -264,7 +264,7 @@ func TestKReviewRetry2DiscardEdits(t *testing.T) {
 			"shell", map[string]any{"command": "rm README.md && printf 'reviewer-added-note\\n' > notes.txt"})
 	}
 
-	t.Run("uncommitted edits are discarded before review 2", func(t *testing.T) {
+	t.Run("uncommitted edits are retained and verified before review 2", func(t *testing.T) {
 		t.Parallel()
 		e := newEnv(t)
 		f := e.prov
@@ -278,46 +278,34 @@ func TestKReviewRetry2DiscardEdits(t *testing.T) {
 			t.Fatalf("exit %d err %v\n%s", a.exit, a.err, a.shown())
 		}
 		id := e.onlyRun()
-		// Review 2 began on the green candidate: the builder's bytes, not the reviewer's and not
-		// HEAD's pre-build tree.
-		eq(t, "checkout when review 2 began", seen, map[string]string{"app.txt": "candidate\n", "README.md": "# Fixture project\n"})
+		// Review 2 began on the retained repair: the reviewer's modification, deletion and addition,
+		// verified green, not the previous green base.
+		eq(t, "checkout when review 2 began", seen, map[string]string{"app.txt": "reviewer edit\n", "notes.txt": "reviewer-added-note\n"})
 		reqs := f.reviewRequests()
 		eq(t, "review requests", len(reqs), 4)
-		eq(t, "review 2 opening material", jsonOf(requestInput(reqs[3])[0]), jsonOf(requestInput(reqs[0])[0]))
 		eq(t, "fresh conversation input", len(requestInput(reqs[3])), 1)
-		for _, leaked := range []string{"reviewer edit", "reviewer-added-note", "function_call"} {
-			lacks(t, "review 2", requestText(reqs[3]), leaked)
-		}
+		contains(t, "review 2 sees the repair", requestText(reqs[3]), "reviewer edit")
+		contains(t, "review 2 sees the addition", requestText(reqs[3]), "reviewer-added-note")
+		lacks(t, "review 2 carries no invalid conversation", requestText(reqs[3]), "function_call")
 		if cacheKey(reqs[0]) == "" || cacheKey(reqs[0]) == cacheKey(reqs[3]) || cacheKey(reqs[0]) != cacheKey(reqs[2]) {
 			t.Fatalf("cache identities %q %q %q", cacheKey(reqs[0]), cacheKey(reqs[2]), cacheKey(reqs[3]))
 		}
 		eq(t, "builder requests", f.count()-len(reqs), 1)
 
-		// The run log names what was discarded, from the checkout's point of view.
+		// Nothing is discarded; the fresh review concerns the verified repair tree.
 		events := e.events(id)
-		discarded := eventsNamed(events, "review_edits_discarded")
-		eq(t, "discard events", len(discarded), 1)
-		eq(t, "discarded review", discarded[0]["review"], any(float64(1)))
-		var paths []string
-		for _, p := range discarded[0]["paths"].([]any) {
-			m := p.(map[string]any)
-			paths = append(paths, m["change"].(string)+":"+m["path"].(string))
-		}
-		eq(t, "discarded paths", paths, []string{"deleted:README.md", "modified:app.txt", "added:notes.txt"})
+		eq(t, "discard events", len(eventsNamed(events, "review_edits_discarded")), 0)
 		retries := eventsNamed(events, "review_retry")
 		eq(t, "retry events", len(retries), 1)
-		eq(t, "retry tree is the discard's tree", retries[0]["tree"], discarded[0]["tree"])
 
-		// The landed commit is exactly the green candidate.
+		// The landed commit is exactly the verified repair: modification, deletion and addition.
 		eq(t, "commits", e.commitsSince(start), "1")
-		eq(t, "committed tree", e.gitOut("rev-parse", "HEAD^{tree}"), discarded[0]["tree"].(string))
-		eq(t, "committed app.txt", e.gitOut("show", "HEAD:app.txt"), "candidate")
-		eq(t, "committed README.md", e.gitOut("show", "HEAD:README.md"), "# Fixture project")
+		eq(t, "committed tree", e.gitOut("rev-parse", "HEAD^{tree}"), retries[0]["tree"].(string))
+		eq(t, "committed app.txt", e.gitOut("show", "HEAD:app.txt"), "reviewer edit")
+		eq(t, "committed notes.txt", e.gitOut("show", "HEAD:notes.txt"), "reviewer-added-note")
+		lacks(t, "the tracked deletion landed", e.gitOut("ls-tree", "--name-only", "HEAD"), "README.md")
 		eq(t, "status", e.gitOut("status", "--porcelain"), "")
-		if _, err := os.Stat(filepath.Join(e.root, "notes.txt")); !os.IsNotExist(err) {
-			t.Fatal("the reviewer's added file survived")
-		}
-		eq(t, "passes: no completed check was rerun", e.result(id)["passes"], any(float64(1)))
+		eq(t, "passes: the repair was verified", e.result(id)["passes"], any(float64(2)))
 		eq(t, "reviews", e.result(id)["reviews"], any(float64(2)))
 	})
 
@@ -344,13 +332,13 @@ func TestKReviewRetry2DiscardEdits(t *testing.T) {
 		eq(t, "the fourth reviewer's edit is left in place", e.read("app.txt"), "reviewer edit\n")
 		eq(t, "head", e.head(), start)
 
-		// An explicit resume discards the edits and starts one fresh review of the green tree.
+		// An explicit resume verifies the retained repair and starts one fresh review of that tree;
+		// it does not replay Shape or Build and does not discard the repair.
 		f.then(submit(f, "approve", finding("note", "fine")))
 		r := e.resumeReviewed(id)
 		if r.exit != 0 {
 			t.Fatalf("resume exit %d\n%s", r.exit, r.shown())
 		}
-		contains(t, "stdout", r.shown(), "discarded review 4's uncommitted edits, which are not part of that green candidate:")
 		eq(t, "review requests", len(f.reviewRequests()), 10)
 		child := ""
 		for _, other := range e.runIDs() {
@@ -358,11 +346,10 @@ func TestKReviewRetry2DiscardEdits(t *testing.T) {
 				child = other
 			}
 		}
-		discarded := eventsNamed(e.events(child), "review_edits_discarded")
-		eq(t, "discard events", len(discarded), 1)
-		eq(t, "discarded review", discarded[0]["review"], any(float64(4)))
-		eq(t, "committed app.txt", e.gitOut("show", "HEAD:app.txt"), "candidate")
-		eq(t, "passes: no completed check was rerun", e.result(child)["passes"], any(float64(1)))
+		eq(t, "discard events", len(eventsNamed(e.events(child), "review_edits_discarded")), 0)
+		eq(t, "resume retry events", len(eventsNamed(e.events(child), "review_retry")), 1)
+		eq(t, "committed app.txt", e.gitOut("show", "HEAD:app.txt"), "reviewer edit")
+		eq(t, "passes: the repair was verified on resume", e.result(child)["passes"], any(float64(2)))
 	})
 
 	t.Run("a committed reviewer change is not undone and not retried", func(t *testing.T) {

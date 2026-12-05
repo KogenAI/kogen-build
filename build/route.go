@@ -73,7 +73,7 @@ func (s steps) Continuable() bool { return !s.b.externalReviewStage() }
 // Fresh prepares the fresh review of a review-only checkpoint, or of the external review stage.
 func (s steps) Fresh(ctx context.Context, stage string) (verify.Pass, error) {
 	if stage == StageReviewOnly {
-		return s.b.reviewOnlyFresh()
+		return s.b.reviewOnlyFresh(ctx)
 	}
 	return s.b.externalReviewFresh()
 }

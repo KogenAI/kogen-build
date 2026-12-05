@@ -128,6 +128,9 @@ func (e reviewEnv) Request(ctx context.Context, r review.Request) (*provider.Res
 		Retain: func(c *Continuation, input []any) {
 			if raw, err := r.Retain(input); err == nil {
 				c.Review = raw
+				if sess, derr := review.DecodeSession(raw); derr == nil && sess.Seen != "" {
+					e.b.reviewSeen = sess.Seen
+				}
 			}
 		},
 		Prefill: r.Prefill, ForceTool: r.ForceTool,

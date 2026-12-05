@@ -1,0 +1,137 @@
+package build
+
+import (
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"os"
+	"testing"
+
+	"github.com/KogenAI/kogen-coordinator/git"
+	"github.com/KogenAI/kogen-coordinator/project"
+)
+
+const recheckCommand = "cat app.txt"
+
+func TestPreserveReviewRepairAcceptance(t *testing.T) {
+	for _, mode := range []string{"automatic", "interrupted", "blocking", "unrelated-retry", "unrelated-resume"} {
+		t.Run(mode, func(t *testing.T) { observePreserveReviewRepair(t, mode) })
+	}
+}
+
+// This fixture reports observations even when the feature is missing. The step is the oracle.
+func observePreserveReviewRepair(t *testing.T, mode string) {
+	e := newEnv(t, func(c *project.Config) {
+		c.Checks = []project.Check{{Name: "app-bytes", Run: recheckCommand}}
+	})
+	start := e.head()
+	f := e.prov
+	f.then(landScript(f)...)
+	f.then(f.calls(writeApp("review repair\n")...))
+	repo, err := git.Open(e.root, e.git)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tree := func() string {
+		s, err := repo.Tree(start, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return s
+	}
+	var repairTree, seenApp, seenOther, seenTree, seenHead string
+	recordRepair := func(w http.ResponseWriter, r *http.Request) {
+		repairTree = tree()
+	}
+	verdict := submit(f, "approve")
+	if mode == "blocking" {
+		verdict = submit(f, "changes", finding("blocking", "fixture still has a substantive blocker"))
+	}
+	observe := func(w http.ResponseWriter, r *http.Request) {
+		seenApp = e.read("app.txt")
+		other, _ := os.ReadFile(e.root + "/unrelated.txt")
+		seenOther = string(other)
+		seenTree, seenHead = tree(), e.head()
+		verdict(w, r)
+	}
+	var a *attempt
+	resume := mode == "interrupted" || mode == "unrelated-resume"
+	if resume {
+		opened := make(chan struct{})
+		h := hang(opened)
+		f.then(func(w http.ResponseWriter, r *http.Request) { recordRepair(w, r); h(w, r) })
+		running, done := e.startReviewed()
+		select {
+		case <-opened:
+			running.s.Interrupt("SIGINT")
+			<-done
+		case <-done:
+			t.Fatalf("fixture did not reach the interrupted request: %s", running.shown())
+		}
+		a = running
+	} else {
+		bad := rejectedApprove(f)
+		f.then(func(w http.ResponseWriter, r *http.Request) {
+			recordRepair(w, r)
+			if mode == "unrelated-retry" {
+				e.write("unrelated.txt", "operator change\n")
+			}
+			bad(w, r)
+		}, bad, observe, verdict)
+		a = e.reviewed()
+	}
+	id := e.onlyRun()
+	collect := func(a *attempt, id string) map[string]any {
+		events := []map[string]any{}
+		if id != "" {
+			for _, ev := range e.events(id) {
+				switch ev["event"] {
+				case "review", "review_only", "review_retry", "review_edits_discarded", "pass", "command_result", "commit", "outcome":
+					delete(ev, "at")
+					events = append(events, ev)
+				}
+			}
+		}
+		return map[string]any{"exit": a.exit, "progress": a.errs.String(), "shown": a.shown(), "events": events}
+	}
+	stage := e.checkpointStage(id)
+	checkpointBefore, err := os.ReadFile(e.runPath(id, "checkpoint.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	requests := f.count()
+	stopped := map[string]any{"app": e.read("app.txt"), "head": e.head(), "stage": stage}
+	first := collect(a, id)
+	final := first
+	if resume {
+		if mode == "unrelated-resume" {
+			e.write("unrelated.txt", "operator change\n")
+		}
+		f.replace(observe, verdict)
+		r := e.resumeReviewed(id)
+		child := ""
+		for _, run := range e.runIDs() {
+			if run != id {
+				child = run
+			}
+		}
+		final = collect(r, child)
+	}
+	checkpointAfter, err := os.ReadFile(e.runPath(id, "checkpoint.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	other, _ := os.ReadFile(e.root + "/unrelated.txt")
+	raw, err := json.Marshal(map[string]any{
+		"first": first, "final": final, "start": start, "stopped": stopped,
+		"head": e.head(), "head_tree": e.gitOut("rev-parse", "HEAD^{tree}"),
+		"commits": e.commitsSince(start), "app": e.read("app.txt"), "other": string(other),
+		"repair_tree": repairTree, "seen_app": seenApp, "seen_other": seenOther, "seen_tree": seenTree, "seen_head": seenHead,
+		"builder_requests": f.count() - len(f.reviewRequests()), "resume_requests": f.count() - requests,
+		"runs": len(e.runIDs()), "original_checkpoint_unchanged": string(checkpointBefore) == string(checkpointAfter),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	fmt.Printf("REVIEW_REPAIR_OBSERVATION %s\n", raw)
+}

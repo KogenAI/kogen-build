@@ -1,0 +1,12 @@
+{
+  "None": false,
+  "Path": ".kogen/models/preserve-review-repairs-on-verdict-retry/model.qnt",
+  "Invariants": [
+    "KeepOwnedRepair",
+    "ReviewVerifiedTree",
+    "LandOnlyApproved"
+  ],
+  "Seed": "7",
+  "Samples": "200",
+  "Steps": "20"
+}

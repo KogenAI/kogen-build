@@ -1,0 +1,93 @@
+{
+  "correct": {
+    "files": {
+      "build/review_retry.go": {
+        "patch": "--- a/build/review_retry.go\n+++ b/build/review_retry.go\n@@ -3,6 +3,7 @@\n import (\n \t\"bytes\"\n \t\"context\"\n+\t\"errors\"\n \t\"fmt\"\n \t\"path/filepath\"\n \t\"slices\"\n@@ -43,6 +44,23 @@\n \n // takeInvalid is the fact of the review that just ended invalid, or nil when err is anything\n // else.\n+func (b *Attempt) preservedInterruption(ctx context.Context, err error) *invalidReview {\n+\tc := b.retryBoundary\n+\tif c.Stage != StageReview || c.Pass == nil || c.Base == nil {\n+\t\treturn nil\n+\t}\n+\tsess, decodeErr := review.DecodeSession(c.Review)\n+\tif decodeErr != nil || sess.Reopened || sess.Seen == \"\" || sess.Seen == c.Base.Tree {\n+\t\treturn nil\n+\t}\n+\te, typed := sys.AsError(err)\n+\tif b.s.Err() == nil && !errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded) && ctx.Err() == nil &&\n+\t\t!(typed && (e.Reason == \"context_budget_exceeded\" || e.Class == \"provider\")) {\n+\t\treturn nil\n+\t}\n+\treturn &invalidReview{Review: b.Review, Base: c.Base, Pass: *c.Pass, Reason: \"review_interrupted\", Repaired: sess.Repaired}\n+}\n+\n func (b *Attempt) takeInvalid(err error) *invalidReview {\n \tinv := b.invalid\n \tb.invalid = nil\n@@ -67,11 +85,15 @@\n \t\t\treturn approved, nil\n \t\t}\n \t\tinv := b.takeInvalid(err)\n+\t\tbadVerdict := inv != nil\n+\t\tif inv == nil {\n+\t\t\tinv = b.preservedInterruption(ctx, err)\n+\t\t}\n \t\tif inv == nil {\n \t\t\treturn Approved{}, err\n \t\t}\n \t\tinv.Base = invalidBase(inv)\n-\t\tautomatic := inv.Base != nil && !inv.Repaired &&\n+\t\tautomatic := badVerdict && b.s.Err() == nil && ctx.Err() == nil && inv.Base != nil && !inv.Repaired &&\n \t\t\t(b.ReviewRetry == nil || b.ReviewRetry.Tree != inv.Base.Tree || len(b.ReviewRetry.Invalid) < 3)\n \t\tif why := b.reviewOnlyBlocked(inv, automatic); why != \"\" {\n \t\t\tb.Run.Event(map[string]any{\"event\": \"review_only\", \"review\": inv.Review, \"eligible\": false, \"why\": why})\n@@ -79,6 +101,10 @@\n \t\t\treturn Approved{}, err\n \t\t}\n \t\tpass := *inv.Base\n+\t\tpreserved, errTree := snapshotTree(b.repo, b.Start, b.Excluded)\n+\t\tif errTree != nil {\n+\t\t\treturn Approved{}, errTree\n+\t\t}\n \t\trr := b.reviewRetryOf(pass.Tree)\n \t\tnext := \"stop\"\n \t\tif automatic {\n@@ -89,7 +115,7 @@\n \t\t\tRun: b.Run.ID, Next: next,\n \t\t})\n \t\tb.SetPhase(phaseReview)\n-\t\tif err := b.Save(Continuation{Stage: StageReviewOnly, Pass: &pass}); err != nil {\n+\t\tif err := b.Save(Continuation{Stage: StageReviewOnly, Pass: &pass, Tree: preserved}); err != nil {\n \t\t\treturn Approved{}, err\n \t\t}\n \t\tb.Run.Event(map[string]any{\n@@ -100,11 +126,20 @@\n \t\t\tb.forcedReviewDiagnostic(inv, true)\n \t\t\treturn Approved{}, err\n \t\t}\n+\t\tif preserved != pass.Tree {\n+\t\t\tpass, err = b.verifyReviewRetry(ctx, preserved)\n+\t\t\tif err != nil {\n+\t\t\t\treturn Approved{}, err\n+\t\t\t}\n+\t\t}\n \t\tb.Run.Event(map[string]any{\n \t\t\t\"event\": \"review_retry\", \"kind\": \"automatic\", \"from_review\": inv.Review, \"review\": inv.Review + 1, \"tree\": pass.Tree,\n \t\t})\n-\t\tb.s.Progress(fmt.Sprintf(\"kogen: review %d ended without a valid verdict; starting a fresh review of the unchanged candidate\", inv.Review))\n-\t\trun = func() (Approved, error) { return b.deps.reviewer().Review(ctx, b, pass) }\n+\t\tb.s.Progress(fmt.Sprintf(\"kogen: review %d ended without a valid verdict; starting a fresh review\", inv.Review))\n+\t\trun = func() (Approved, error) {\n+\t\t\tb.ReviewStart = pass.Tree\n+\t\t\treturn b.deps.reviewer().Review(ctx, b, pass)\n+\t\t}\n \t}\n }\n \n@@ -153,17 +188,22 @@\n \t\t\treturn err.Error()\n \t\t}\n \t}\n-\tif !discard {\n-\t\treturn \"\"\n-\t}\n \ttree, err := snapshotTree(b.repo, b.Start, b.Excluded)\n \tif err != nil {\n \t\treturn \"the candidate tree cannot be read: \" + err.Error()\n \t}\n-\tif tree != inv.Base.Tree {\n-\t\tif _, err := b.discardReviewEdits(&invalidReview{Review: inv.Review, Pass: *inv.Base}, tree); err != nil {\n-\t\t\treturn \"the reviewer's uncommitted edits could not be discarded: \" + err.Error()\n-\t\t}\n+\towned := inv.Base.Tree\n+\tif c := b.retryBoundary; c.Stage == StageReview && c.Pass != nil {\n+\t\tif sess, err := review.DecodeSession(c.Review); err == nil && sess.Seen != \"\" {\n+\t\t\towned = sess.Seen\n+\t\t}\n+\t}\n+\tif tree != owned {\n+\t\tpaths, err := b.observedChanges(owned, tree)\n+\t\tif err != nil {\n+\t\t\treturn \"the changed paths cannot be inspected: \" + err.Error()\n+\t\t}\n+\t\treturn \"candidate contents/modes or unrelated paths changed: \" + strings.Join(paths, \", \")\n \t}\n \treturn \"\"\n }\n@@ -271,19 +311,25 @@\n // review of the saved green pass, with no builder round and no verification rerun. An automatic\n // fresh review of this tree is recorded as started; whether another follows is decided by the\n // number of invalid reviews recorded for the tree.\n-func (b *Attempt) reviewOnlyFresh() (verify.Pass, error) {\n+func (b *Attempt) reviewOnlyFresh(ctx context.Context) (verify.Pass, error) {\n \tc := b.Continuation\n \tpass := *c.Pass\n \ttree, err := snapshotTree(b.repo, b.Start, b.Excluded)\n \tif err != nil {\n \t\treturn verify.Pass{}, err\n \t}\n+\texpected := c.Tree\n+\tif expected == \"\" {\n+\t\texpected = pass.Tree\n+\t}\n+\tif tree != expected {\n+\t\treturn verify.Pass{}, core.ResumeRefused(\"candidate contents/modes or unrelated paths changed: \" + b.treeDrift(tree, expected))\n+\t}\n \tif tree != pass.Tree {\n-\t\tpaths, err := b.discardReviewEdits(&invalidReview{Review: b.Review, Pass: pass}, tree)\n+\t\tpass, err = b.verifyReviewRetry(ctx, tree)\n \t\tif err != nil {\n-\t\t\treturn verify.Pass{}, core.ResumeRefused(\"review \" + fmt.Sprint(b.Review) + \"'s uncommitted edits could not be discarded: \" + err.Error())\n-\t\t}\n-\t\tb.s.Puts(fmt.Sprintf(\"discarded review %d's uncommitted edits, which are not part of that green candidate: %s\", b.Review, strings.Join(paths, \", \")))\n+\t\t\treturn verify.Pass{}, err\n+\t\t}\n \t}\n \t// The fresh review judges the saved green pass, as an ordinary Build's review follows its\n \t// green pass; the checkpoint's last pass may be a later one of the stopped review's repairs.\n@@ -291,7 +337,7 @@\n \tif err := b.Track(); err != nil {\n \t\treturn verify.Pass{}, err\n \t}\n-\trr := b.reviewRetryOf(pass.Tree)\n+\trr := b.reviewRetryOf(c.Pass.Tree)\n \trr.Automatic = true\n \tvar invalid []map[string]any\n \tfor _, i := range rr.Invalid {\n@@ -309,6 +355,20 @@\n \t})\n \tif err := b.Save(c); err != nil {\n \t\treturn verify.Pass{}, err\n+\t}\n+\treturn pass, nil\n+}\n+\n+func (b *Attempt) verifyReviewRetry(ctx context.Context, expected string) (verify.Pass, error) {\n+\tpass, err := b.Verify(ctx)\n+\tif err != nil {\n+\t\treturn pass, err\n+\t}\n+\tif pass.Tree != expected || !pass.Clean || len(pass.Moved) != 0 {\n+\t\treturn pass, core.ResumeRefused(\"candidate contents/modes or unrelated paths changed: \" + b.treeDrift(pass.Tree, expected))\n+\t}\n+\tif !pass.Green {\n+\t\treturn pass, sys.Fail(\"candidate\", \"review_invalid\", b.PassFeedback(pass, \"submit_review\"), 1)\n \t}\n \treturn pass, nil\n }\n"
+      },
+      "build/build.go": {
+        "patch": "--- a/build/build.go\n+++ b/build/build.go\n@@ -67,6 +67,7 @@\n \tenv envMemory\n \t// invalid is the review that just ended without a valid verdict (review_retry.go).\n \tinvalid *invalidReview\n+\tretryBoundary Continuation\n \t// force is the tool the request being sent must call (RequestSpec.ForceTool), so that the\n \t// size measured for it is that of the request actually sent.\n \tforce string\n"
+      },
+      "build/host.go": {
+        "patch": "--- a/build/host.go\n+++ b/build/host.go\n@@ -160,7 +160,12 @@\n // Save records the review's checkpoint: the Build is in its review phase.\n func (e reviewEnv) Save(c review.Checkpoint) error {\n \te.b.SetPhase(phaseReview)\n-\treturn e.b.Save(Continuation{Stage: c.Stage, Pass: c.Pass, Review: c.Session, Base: c.Base})\n+\tboundary := Continuation{Stage: c.Stage, Pass: c.Pass, Review: c.Session, Base: c.Base}\n+\tif err := e.b.Save(boundary); err != nil {\n+\t\treturn err\n+\t}\n+\te.b.retryBoundary = boundary\n+\treturn nil\n }\n \n // Boundary records the tool boundary of a reviewer's tool call.\n"
+      },
+      "build/route.go": {
+        "patch": "--- a/build/route.go\n+++ b/build/route.go\n@@ -73,7 +73,7 @@\n // Fresh prepares the fresh review of a review-only checkpoint, or of the external review stage.\n func (s steps) Fresh(ctx context.Context, stage string) (verify.Pass, error) {\n \tif stage == StageReviewOnly {\n-\t\treturn s.b.reviewOnlyFresh()\n+\t\treturn s.b.reviewOnlyFresh(ctx)\n \t}\n \treturn s.b.externalReviewFresh()\n }\n"
+      }
+    }
+  },
+  "wrong": [
+    {
+      "name": "discard reviewer bytes before retry",
+      "scenario": "Invalid verdict keeps the repair",
+      "step": "Then preserve-review-repairs-on-verdict-retry: the automatic fresh review sees \"review repair\" without a discard event",
+      "files": {
+        "build/review_retry.go": {
+          "patch": "--- a/build/review_retry.go\n+++ b/build/review_retry.go\n@@ -127,7 +127,7 @@\n \t\t\treturn Approved{}, err\n \t\t}\n \t\tif preserved != pass.Tree {\n-\t\t\tpass, err = b.verifyReviewRetry(ctx, preserved)\n+\t\t\t_, err = b.discardReviewEdits(&invalidReview{Review: inv.Review, Pass: pass}, preserved)\n \t\t\tif err != nil {\n \t\t\t\treturn Approved{}, err\n \t\t\t}\n"
+        }
+      }
+    },
+    {
+      "name": "start the fresh review with stale verification",
+      "scenario": "Invalid verdict keeps the repair",
+      "step": "Then preserve-review-repairs-on-verdict-retry: Verify passes on \"review repair\" before the fresh review starts",
+      "files": {
+        "build/review_retry.go": {
+          "patch": "--- a/build/review_retry.go\n+++ b/build/review_retry.go\n@@ -126,7 +126,7 @@\n \t\t\tb.forcedReviewDiagnostic(inv, true)\n \t\t\treturn Approved{}, err\n \t\t}\n-\t\tif preserved != pass.Tree {\n+\t\tif false {\n \t\t\tpass, err = b.verifyReviewRetry(ctx, preserved)\n \t\t\tif err != nil {\n \t\t\t\treturn Approved{}, err\n"
+        }
+      }
+    },
+    {
+      "name": "rollback on explicit resume",
+      "scenario": "Interrupted review keeps the repair",
+      "step": "Then preserve-review-repairs-on-verdict-retry: the resume verifies and reviews \"review repair\" without repeating Shape or Build",
+      "files": {
+        "build/review_retry.go": {
+          "patch": "--- a/build/review_retry.go\n+++ b/build/review_retry.go\n@@ -326,7 +326,7 @@\n \t\treturn verify.Pass{}, core.ResumeRefused(\"candidate contents/modes or unrelated paths changed: \" + b.treeDrift(tree, expected))\n \t}\n \tif tree != pass.Tree {\n-\t\tpass, err = b.verifyReviewRetry(ctx, tree)\n+\t\t_, err = b.discardReviewEdits(&invalidReview{Review: b.Review, Pass: pass}, tree)\n \t\tif err != nil {\n \t\t\treturn verify.Pass{}, err\n \t\t}\n"
+        }
+      }
+    },
+    {
+      "name": "commit the green repair before the fresh verdict",
+      "scenario": "Commit only after a valid verdict",
+      "step": "Then preserve-review-repairs-on-verdict-retry: only a valid approval of the exact verified tree allows a commit",
+      "files": {
+        "build/review_retry.go": {
+          "patch": "--- a/build/review_retry.go\n+++ b/build/review_retry.go\n@@ -138,6 +138,12 @@\n \t\tb.s.Progress(fmt.Sprintf(\"kogen: review %d ended without a valid verdict; starting a fresh review\", inv.Review))\n \t\trun = func() (Approved, error) {\n \t\t\tb.ReviewStart = pass.Tree\n+\t\t\tif pass.Tree == preserved && preserved != inv.Base.Tree {\n+\t\t\t\tb.Run.Event(map[string]any{\"event\":\"commit\", \"tree\":pass.Tree})\n+\t\t\t\tif _, err := b.repo.Commit(b.s, git.CommitSpec{Tree:pass.Tree, Start:b.Start, Title:b.intent.Title, Slug:b.Slug, MessageFile: filepath.Join(b.Run.Dir,\"commit-message.txt\")}); err != nil {\n+\t\t\t\t\treturn Approved{}, err\n+\t\t\t\t}\n+\t\t\t}\n \t\t\treturn b.deps.reviewer().Review(ctx, b, pass)\n \t\t}\n \t}\n"
+        }
+      }
+    },
+    {
+      "name": "treat blocking verdict as approval",
+      "scenario": "Commit only after a valid verdict",
+      "step": "Then preserve-review-repairs-on-verdict-retry: the blocking verdict leaves \"review repair\" uncommitted and names \"fixture still has a substantive blocker\"",
+      "files": {
+        "build/review_retry.go": {
+          "patch": "--- a/build/review_retry.go\n+++ b/build/review_retry.go\n@@ -138,7 +138,12 @@\n \t\tb.s.Progress(fmt.Sprintf(\"kogen: review %d ended without a valid verdict; starting a fresh review\", inv.Review))\n \t\trun = func() (Approved, error) {\n \t\t\tb.ReviewStart = pass.Tree\n-\t\t\treturn b.deps.reviewer().Review(ctx, b, pass)\n+\t\t\tapproved, err := b.deps.reviewer().Review(ctx, b, pass)\n+\t\t\tif e, ok := sys.AsError(err); ok && e.Reason == \"review_blocked\" {\n+\t\t\t\tb.LastReview.Verdict = \"approve\"\n+\t\t\t\treturn Approved{Pass:pass, Review:*b.LastReview}, nil\n+\t\t\t}\n+\t\t\treturn approved, err\n \t\t}\n \t}\n }\n"
+        }
+      }
+    },
+    {
+      "name": "trust all changes at automatic retry",
+      "scenario": "Unrelated changes still refused",
+      "step": "Then preserve-review-repairs-on-verdict-retry: automatic retry refuses \"unrelated.txt\" without reviewing or committing it",
+      "files": {
+        "build/review_retry.go": {
+          "patch": "--- a/build/review_retry.go\n+++ b/build/review_retry.go\n@@ -198,7 +198,7 @@\n \t\t\towned = sess.Seen\n \t\t}\n \t}\n-\tif tree != owned {\n+\tif tree != owned && !discard {\n \t\tpaths, err := b.observedChanges(owned, tree)\n \t\tif err != nil {\n \t\t\treturn \"the changed paths cannot be inspected: \" + err.Error()\n"
+        }
+      }
+    },
+    {
+      "name": "trust unrelated post-checkpoint edits on resume",
+      "scenario": "Unrelated changes still refused",
+      "step": "Then preserve-review-repairs-on-verdict-retry: explicit resume refuses \"unrelated.txt\" without reviewing or committing it",
+      "files": {
+        "build/review_retry.go": {
+          "patch": "--- a/build/review_retry.go\n+++ b/build/review_retry.go\n@@ -322,7 +322,7 @@\n \tif expected == \"\" {\n \t\texpected = pass.Tree\n \t}\n-\tif tree != expected {\n+\tif tree != expected && c.Stage != StageReviewOnly {\n \t\treturn verify.Pass{}, core.ResumeRefused(\"candidate contents/modes or unrelated paths changed: \" + b.treeDrift(tree, expected))\n \t}\n \tif tree != pass.Tree {\n"
+        },
+        "build/resume.go": {
+          "patch": "--- a/build/resume.go\n+++ b/build/resume.go\n@@ -319,7 +319,7 @@\n \t\t\t\treturn refuse(id, \"unrelated path changed: \"+p, \"\")\n \t\t\t}\n \t\t}\n-\t} else if candidate != doc.Candidate && !b.reviewBlocked() {\n+\t} else if candidate != doc.Candidate && !b.reviewBlocked() && b.Continuation.Stage != StageReviewOnly {\n \t\tpaths, err := b.observedChanges(doc.Candidate, candidate)\n \t\tif err != nil {\n \t\t\treturn err\n"
+        }
+      }
+    }
+  ]
+}

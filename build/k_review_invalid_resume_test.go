@@ -28,7 +28,8 @@ func (e *env) childRun(parent string) string {
 
 // TestKReviewInvalidResumeRepaired: a native review that had repaired (its own pass is red) and
 // then ended without a valid verdict stops with a review-only checkpoint of the builder's green
-// pass, and its resume lands that candidate after one fresh review, with no new pass.
+// pass, keeping the red repair. Its resume verifies the retained repair, which is still red, so
+// it stops without a fresh review or a commit, leaving the repair and the checkpoint in place.
 func TestKReviewInvalidResumeRepaired(t *testing.T) {
 	t.Parallel()
 	e := newEnv(t)
@@ -63,30 +64,30 @@ func TestKReviewInvalidResumeRepaired(t *testing.T) {
 	eq(t, "head", e.head(), start)
 
 	f.then(submit(f, "approve", finding("note", "fine")))
+	requests := f.count()
 	r := e.resumeReviewed(id)
-	if r.exit != 0 {
-		t.Fatalf("resume exit %d\n%s", r.exit, r.shown())
-	}
-	contains(t, "stdout", r.shown(), "discarded review 1's uncommitted edits, which are not part of that green candidate: app.txt")
+	wantStop(t, r, "candidate/review_repair_unverified")
 	child := e.childRun(id)
-	discarded := eventsNamed(e.events(child), "review_edits_discarded")
-	eq(t, "discard events", len(discarded), 1)
-	eq(t, "discard tree", discarded[0]["tree"], pass["tree"])
-	eq(t, "retry events", len(eventsNamed(e.events(child), "review_retry")), 1)
-	eq(t, "committed app.txt", e.gitOut("show", "HEAD:app.txt"), "candidate")
-	eq(t, "commits", e.commitsSince(start), "1")
+	eq(t, "the red repair is retained, not discarded", e.read("app.txt"), "red\n")
+	eq(t, "head", e.head(), start)
+	eq(t, "no commit of unverified work", e.commitsSince(start), "0")
+	eq(t, "the review-only checkpoint is retained", e.checkpointStage(child), StageReviewOnly)
+	eq(t, "discard events", len(eventsNamed(e.events(child), "review_edits_discarded")), 0)
+	eq(t, "no fresh review of unverified work", len(eventsNamed(e.events(child), "review_retry")), 0)
+	eq(t, "no fresh reviewer request", f.count(), requests)
 	res := e.result(child)
-	eq(t, "no new pass", res["passes"], e.result(id)["passes"])
-	eq(t, "reviews", res["reviews"], any(float64(2)))
+	// The red repair is not reusable green evidence, so resume verifies it again: the base pass
+	// plus the build's and the resume's red verification of the repair.
+	eq(t, "the retained repair was verified red", res["passes"], any(float64(3)))
+	eq(t, "no fresh review", res["reviews"], any(float64(1)))
 }
 
-// TestKReviewInvalidResumeNativeBase: an interrupted native review that had repaired resumes
-// from its checkpoint with the recorded base and, ending without a valid verdict, stops with a
-// review-only checkpoint of pass 1. A checkpoint written before the base was recorded gives a
-// repaired session no base: nothing is saved but the review checkpoint.
+// TestKReviewInvalidResumeNativeBase: an interrupted native review with a recorded base keeps
+// the repair at a review-only checkpoint; resume stops if that repair is still red. A legacy
+// review checkpoint without a recorded base cannot be converted after an invalid verdict.
 func TestKReviewInvalidResumeNativeBase(t *testing.T) {
 	t.Parallel()
-	interrupted := func(t *testing.T) (*env, string) {
+	interrupted := func(t *testing.T) (*env, string, map[string]any, map[string]any) {
 		e := newEnv(t)
 		f := e.prov
 		f.then(landScript(f)...)
@@ -94,41 +95,29 @@ func TestKReviewInvalidResumeNativeBase(t *testing.T) {
 		f.then(repairThenApprove(f), hang(opened))
 		a, done := e.startReviewed()
 		<-opened
+		id := e.onlyRun()
+		doc, state := e.checkpoint(id)
 		a.s.Interrupt("SIGINT")
 		<-done
 		eq(t, "exit", a.exit, 130)
-		id := e.onlyRun()
-		cont, session := sessionOfRun(t, e, id)
-		eq(t, "stage", cont["stage"], any("review"))
-		eq(t, "repaired", session["repaired"], any(true))
-		base := cont["base"].(map[string]any)
-		eq(t, "base is the builder's pass", base["n"], any(float64(1)))
-		pass := cont["pass"].(map[string]any)
-		if pass["green"] == true {
-			t.Fatalf("the current pass is not the red repair: %v", pass)
-		}
-		return e, id
+		eq(t, "stage", e.checkpointStage(id), StageReviewOnly)
+		return e, id, doc, state
 	}
 
 	t.Run("the recorded base survives the resume", func(t *testing.T) {
 		t.Parallel()
-		e, id := interrupted(t)
-		f := e.prov
-		f.replace(rejectedApprove(f))
-		f.then(rejectedApprove(f))
-		wantStop(t, e.resumeReviewed(id), "candidate/review_invalid")
+		e, id, _, _ := interrupted(t)
+		requests := e.prov.count()
+		wantStop(t, e.resumeReviewed(id), "candidate/review_repair_unverified")
 		child := e.childRun(id)
 		eq(t, "stage", e.checkpointStage(child), StageReviewOnly)
-		cont, _ := sessionOfRun(t, e, child)
-		eq(t, "the checkpoint pass is pass 1", cont["pass"].(map[string]any)["n"], any(float64(1)))
-		only := eventsNamed(e.events(child), "review_only")
-		eq(t, "eligible", only[len(only)-1]["eligible"], any(true))
+		eq(t, "repair retained", e.read("app.txt"), "red\n")
+		eq(t, "no fresh reviewer", e.prov.count(), requests)
 	})
 
 	t.Run("a repaired session without a recorded base has none", func(t *testing.T) {
 		t.Parallel()
-		e, id := interrupted(t)
-		doc, state := e.checkpoint(id)
+		e, id, doc, state := interrupted(t)
 		delete(state["continuation"].(map[string]any), "base")
 		doc["state"] = state
 		e.writeCheckpoint(id, doc)

@@ -306,22 +306,23 @@ func TestKReviewVerdictStrandSafety(t *testing.T) {
 		return only[len(only)-1]
 	}
 
-	t.Run("an unchanged candidate after discarded edits stays reviewable", func(t *testing.T) {
+	t.Run("a retained repair stays reviewable across later unedited reviews", func(t *testing.T) {
 		t.Parallel()
 		e, id, _ := stopWith(t, strandEdits, nil)
 		only := eventsNamed(e.events(id), "review_only")
 		eq(t, "review-only events", len(only), 4)
 		eq(t, "last eligible: the unchanged later reviewers caused no false drift", only[3]["eligible"], any(true))
-		eq(t, "discard events", len(eventsNamed(e.events(id), "review_edits_discarded")), 1)
+		eq(t, "discard events", len(eventsNamed(e.events(id), "review_edits_discarded")), 0)
 		eq(t, "stage", e.checkpointStage(id), StageReviewOnly)
-		eq(t, "candidate", e.read("app.txt"), "candidate\n")
+		eq(t, "candidate", e.read("app.txt"), "reviewer edit\n")
 		e.prov.then(submit(e.prov, "approve"))
 		if r := e.resumeReviewed(id); r.exit != 0 {
 			t.Fatalf("resume exit %d\n%s", r.exit, r.shown())
 		}
+		eq(t, "the retained repair landed", e.gitOut("show", "HEAD:app.txt"), "reviewer edit")
 	})
 
-	t.Run("a later invalid review's edits are left in place and a resume discards them", func(t *testing.T) {
+	t.Run("a later invalid review's edits are left in place and a resume verifies and reviews them", func(t *testing.T) {
 		t.Parallel()
 		e, id, start := stopWith(t, nil, func(f *fakeProvider) handler {
 			return f.calls("write_file", map[string]any{"path": "app.txt", "content": "reviewer edit\n"})
@@ -361,15 +362,15 @@ func TestKReviewVerdictStrandSafety(t *testing.T) {
 		eq(t, "provider requests", e.prov.count(), requests)
 		e.write("app.txt", "reviewer edit\n")
 
-		// The unchanged stopped candidate resumes: the edits are discarded and one fresh review
-		// of the green tree approves it.
+		// The unchanged stopped candidate resumes: the retained repair is verified and one fresh
+		// review of that tree approves and lands it, with no discard and no Shape or Build replay.
 		e.prov.then(submit(e.prov, "approve"))
 		r = e.resumeReviewed(id)
 		if r.exit != 0 {
 			t.Fatalf("resume exit %d\n%s", r.exit, r.shown())
 		}
-		contains(t, "stdout", r.shown(), "discarded review 4's uncommitted edits, which are not part of that green candidate: app.txt")
-		eq(t, "committed app.txt", e.gitOut("show", "HEAD:app.txt"), "candidate")
+		eq(t, "discard events", len(eventsNamed(e.events(id), "review_edits_discarded")), 0)
+		eq(t, "committed app.txt", e.gitOut("show", "HEAD:app.txt"), "reviewer edit")
 	})
 
 	t.Run("a moved HEAD is reported as HEAD, not as drift of contents", func(t *testing.T) {

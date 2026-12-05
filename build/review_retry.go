@@ -3,6 +3,7 @@ package build
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"path/filepath"
 	"slices"
@@ -17,18 +18,21 @@ import (
 )
 
 // An independent review that ends without a valid verdict must not strand a green candidate
-// that nothing is wrong with. For the exact verified tree there are up to three automatic fresh reviews
-// (each a new conversation of the same kind with the same material and rules, numbered as the next
-// review), and after that allowance is spent an explicit `kogen intent resume` of the
-// review-only checkpoint starts one more fresh review per resume. Neither reuses the invalid
-// conversation, replays the builder, or reruns completed verification. A substantive blocker
-// is a valid verdict and never goes through here. Any ending without a valid verdict qualifies,
-// whatever its reason, native or external reviewer. The green candidate is the base of the
-// review session: the complete green pass it was started from, which stays the same through the
-// session's repairs. A reviewer that edited the checkout without committing is no obstacle: at
-// each automatic retry its uncommitted edits are discarded (and logged) so that the fresh review
-// starts from the exact green candidate tree; at the review-only stop they are left in place
-// and an explicit resume discards and logs them before its fresh review.
+// that nothing is wrong with, and it must not throw away the reviewer's own repair. For the
+// exact verified tree there are up to three automatic fresh reviews (each a new conversation of
+// the same kind with the same material and rules, numbered as the next review), and after that
+// allowance is spent an explicit `kogen intent resume` of the review-only checkpoint starts one
+// more fresh review per resume. Neither reuses the invalid conversation, replays the builder, or
+// reruns completed verification of an unchanged tree. A substantive blocker is a valid verdict
+// and never goes through here. Any ending without a valid verdict qualifies, whatever its reason,
+// native or external reviewer. The green candidate is the base of the review session: the
+// complete green pass it was started from, which stays the same through the session's repairs.
+// A reviewer that edited the checkout without committing keeps its exact candidate: the retained
+// modifications, additions, deletions and modes are bound to the reviewer's own last trusted
+// review boundary, never restored to the previous green tree. A retained tree that differs from
+// the saved green pass goes through ordinary Verify before a fresh review judges it; a tree that
+// is not the reviewer's own (a missing or ambiguous owner, or unrelated drift) refuses the retry
+// or resume with the custody diagnostic and is left untouched.
 
 // invalidBase is the green pass the review session was started from. A session that has not
 // repaired still works from the pass it was given; a repaired one without a recorded base has
@@ -54,26 +58,48 @@ func (b *Attempt) takeInvalid(err error) *invalidReview {
 
 // reviewWithRetry runs first, the Build's ordinary review (or the resume of a saved one), and
 // handles a review that ended without a valid verdict. At a safe boundary of a green candidate
-// (the base of the review) the review-only checkpoint is saved; if fewer than three invalid reviews
-// of this green tree are already recorded and the review had not repaired, the invalid review is
-// recorded first, the reviewer's edits are discarded and a fresh review follows at once. Any
-// other ending, and an invalid review at an unsafe boundary, is returned unchanged.
+// (the base of the review) the review-only checkpoint is saved, binding the exact retained
+// candidate; if fewer than three invalid reviews of this green tree are already recorded and the
+// review had not repaired, the invalid review is recorded first and a fresh review follows at
+// once, of the retained tree after ordinary Verify when it differs from the saved green pass. Any
+// other ending, and an invalid review at an unsafe boundary, is returned unchanged; an
+// interrupted non-repaired review keeps its retained candidate at the review-only checkpoint.
 func (b *Attempt) reviewWithRetry(ctx context.Context, first func() (Approved, error)) (Approved, error) {
 	run := first
+	// The green base of the review session stays the complete pass it started from through the
+	// session's repairs and across an explicit resume (a resumed session reloads it from the
+	// checkpoint). The retained candidate is bound and verified separately, so a repair resets
+	// neither the per-tree allowance nor the review numbering.
+	sessionBase := b.Continuation.Base
 	for {
 		b.invalid = nil
+		b.reviewSeen = ""
 		approved, err := run()
 		if err == nil {
 			return approved, nil
 		}
 		inv := b.takeInvalid(err)
 		if inv == nil {
+			// Preserve interrupted requests, but never turn a substantive verdict into a retry.
+			var interrupted *sys.Interrupted
+			e, typed := sys.AsError(err)
+			if errors.As(err, &interrupted) || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) || ctx.Err() != nil || (typed && (e.Class == "provider" || e.Reason == "context_budget_exceeded")) {
+				if perr := b.preserveInterruptedReview(); perr != nil {
+					return Approved{}, perr
+				}
+			}
 			return Approved{}, err
 		}
 		inv.Base = invalidBase(inv)
-		automatic := inv.Base != nil && !inv.Repaired &&
+		if sessionBase != nil {
+			inv.Base = sessionBase
+		} else {
+			sessionBase = inv.Base
+		}
+		automatic := ctx.Err() == nil && b.s.Err() == nil && inv.Base != nil && !inv.Repaired &&
 			(b.ReviewRetry == nil || b.ReviewRetry.Tree != inv.Base.Tree || len(b.ReviewRetry.Invalid) < 3)
-		if why := b.reviewOnlyBlocked(inv, automatic); why != "" {
+		why, retained := b.reviewOnlyBlocked(inv)
+		if why != "" {
 			b.Run.Event(map[string]any{"event": "review_only", "review": inv.Review, "eligible": false, "why": why})
 			b.forcedReviewDiagnostic(inv, false)
 			return Approved{}, err
@@ -89,7 +115,7 @@ func (b *Attempt) reviewWithRetry(ctx context.Context, first func() (Approved, e
 			Run: b.Run.ID, Next: next,
 		})
 		b.SetPhase(phaseReview)
-		if err := b.Save(Continuation{Stage: StageReviewOnly, Pass: &pass}); err != nil {
+		if err := b.Save(Continuation{Stage: StageReviewOnly, Pass: &pass, Base: &pass}); err != nil {
 			return Approved{}, err
 		}
 		b.Run.Event(map[string]any{
@@ -100,11 +126,17 @@ func (b *Attempt) reviewWithRetry(ctx context.Context, first func() (Approved, e
 			b.forcedReviewDiagnostic(inv, true)
 			return Approved{}, err
 		}
+		reviewPass, verr := b.verifyRetainedRepair(ctx, pass, retained)
+		if verr != nil {
+			return Approved{}, verr
+		}
+		// The verified retained tree is reusable green evidence for the next retry of this session.
+		b.LastPass = &reviewPass
 		b.Run.Event(map[string]any{
-			"event": "review_retry", "kind": "automatic", "from_review": inv.Review, "review": inv.Review + 1, "tree": pass.Tree,
+			"event": "review_retry", "kind": "automatic", "from_review": inv.Review, "review": inv.Review + 1, "tree": reviewPass.Tree,
 		})
-		b.s.Progress(fmt.Sprintf("kogen: review %d ended without a valid verdict; starting a fresh review of the unchanged candidate", inv.Review))
-		run = func() (Approved, error) { return b.deps.reviewer().Review(ctx, b, pass) }
+		b.s.Progress(fmt.Sprintf("kogen: review %d ended without a valid verdict; keeping its candidate and starting a fresh review of the verified tree", inv.Review))
+		run = func() (Approved, error) { return b.deps.reviewer().Review(ctx, b, reviewPass) }
 	}
 }
 
@@ -130,42 +162,114 @@ func (b *Attempt) reviewRetryOf(tree string) *ReviewRetry {
 }
 
 // reviewOnlyBlocked says why the review that ended invalid is not a safe boundary for a
-// review-only checkpoint of its green candidate ("" when it is): the review must have a base,
-// the complete green pass it was started from, with every ordinary precondition of the checkout
-// intact (HEAD, index, approval, baseline and configuration, custody). Tools the reviewer used
-// are no obstacle: when the fresh review is starting at once (discard) and the checkout holds
-// only uncommitted edits of the reviewer, they are discarded and logged first, so that the review
-// starts from the exact green tree; otherwise they are left in place for the resume to discard.
-// A committed change moved HEAD and never qualifies.
-func (b *Attempt) reviewOnlyBlocked(inv *invalidReview, discard bool) string {
+// review-only checkpoint of its green candidate ("" when it is), and the exact retained candidate
+// tree when it is: the review must have a base, the complete green pass it was started from, with
+// every ordinary precondition of the checkout intact (HEAD, index, approval, baseline and
+// configuration, custody). The checkout must be the reviewer's own candidate at its last trusted
+// review boundary: the observed tree is compared against the tree the review session last saw,
+// not against the green base, so the reviewer's retained repair is kept and a mixed
+// reviewer/operator delta (or any other drift) is refused with the custody diagnostic and left
+// untouched. A committed change moved HEAD and never qualifies.
+func (b *Attempt) reviewOnlyBlocked(inv *invalidReview) (string, string) {
 	switch {
 	case inv.Reopened:
-		return "the review reopened a blocked review; only its own new decision clears the blocker"
+		return "the review reopened a blocked review; only its own new decision clears the blocker", ""
 	case inv.Base == nil && inv.Repaired:
-		return "the review already had a verdict judged and its verified edits are part of the pass"
+		return "the review already had a verdict judged and its verified edits are part of the pass", ""
 	case inv.Base == nil || !inv.Base.Green || !stateComplete(&b.State, inv.Base, b.model):
-		return "the verified pass is not complete green evidence"
+		return "the verified pass is not complete green evidence", ""
 	}
 	// Higher-priority causes first: a moved HEAD, a changed approval, baseline or index is
 	// reported as itself, never as drift of the candidate's contents.
 	for _, check := range []func() error{b.headIntact, b.BaselineIntact, b.approvalIntact, b.indexIntact} {
 		if err := check(); err != nil {
-			return err.Error()
+			return err.Error(), ""
 		}
-	}
-	if !discard {
-		return ""
 	}
 	tree, err := snapshotTree(b.repo, b.Start, b.Excluded)
 	if err != nil {
-		return "the candidate tree cannot be read: " + err.Error()
+		return "the candidate tree cannot be read: " + err.Error(), ""
 	}
-	if tree != inv.Base.Tree {
-		if _, err := b.discardReviewEdits(&invalidReview{Review: inv.Review, Pass: *inv.Base}, tree); err != nil {
-			return "the reviewer's uncommitted edits could not be discarded: " + err.Error()
+	owned := inv.Base.Tree
+	if b.reviewSeen != "" {
+		owned = b.reviewSeen
+	}
+	if tree != owned {
+		paths, err := b.observedChanges(owned, tree)
+		if err != nil {
+			return "candidate contents/modes or unrelated paths changed: " + err.Error(), ""
 		}
+		return "candidate contents/modes or unrelated paths changed: " + strings.Join(paths, ", ") + "; " + b.treeDrift(tree, owned), ""
 	}
-	return ""
+	return "", tree
+}
+
+// verifyRetainedRepair returns the green pass a fresh review of the retained candidate must
+// judge. An unchanged tree keeps the saved green pass. A retained tree that differs from it is
+// sent through ordinary Verify (reusing complete green evidence of that exact tree when the
+// checkpoint already holds it); a red or interrupted Verify, or one that observes other contents,
+// leaves the retained candidate uncommitted and starts no fresh review.
+func (b *Attempt) verifyRetainedRepair(ctx context.Context, base verify.Pass, retained string) (verify.Pass, error) {
+	if retained == base.Tree {
+		return base, nil
+	}
+	if p := b.LastPass; p != nil && p.Green && p.Tree == retained && stateComplete(&b.State, p, b.model) {
+		return *p, nil
+	}
+	pass, err := b.Verify(ctx)
+	if err != nil {
+		return verify.Pass{}, err
+	}
+	if pass.Tree != retained || !pass.Clean || len(pass.Moved) != 0 {
+		return verify.Pass{}, sys.Fail("candidate", "review_repair_unverified",
+			"verification observed a different candidate than the retained review repair", 1)
+	}
+	if !pass.Green {
+		return verify.Pass{}, sys.Fail("candidate", "review_repair_unverified",
+			"the retained review repair did not pass verification and is left uncommitted: "+strings.Join(pass.Failing, ", "), 1)
+	}
+	return pass, nil
+}
+
+// preserveInterruptedReview keeps a review's retained candidate at the review-only
+// checkpoint when execution ends at a safe review boundary (an interruption, context error or
+// provider ending): the exact reviewer-owned tree is bound separately from its previous green
+// pass, so an explicit native resume verifies and reviews it without a further automatic request.
+// It changes nothing when there is no retained repair or the boundary is unsafe.
+func (b *Attempt) preserveInterruptedReview() error {
+	c := b.Continuation
+	sess, err := review.DecodeSession(c.Review)
+	if err != nil || sess.Reopened {
+		return nil
+	}
+	base := c.Base
+	if base == nil && !sess.Repaired {
+		base = c.Pass
+	}
+	if base == nil || !base.Green || !stateComplete(&b.State, base, b.model) {
+		return nil
+	}
+	retained := b.reviewSeen
+	if retained == "" {
+		retained = sess.Seen
+	}
+	if retained == "" || retained == base.Tree {
+		return nil
+	}
+	// Compare against the session's trusted tree, not a snapshot taken after the error.
+	b.reviewSeen = retained
+	why, _ := b.reviewOnlyBlocked(&invalidReview{Base: base})
+	if why != "" {
+		b.Run.Event(map[string]any{"event": "review_only", "review": b.Review, "eligible": false, "why": why})
+		return core.ResumeRefused(why)
+	}
+	b.reviewRetryOf(base.Tree)
+	b.SetPhase(phaseReview)
+	if err := b.Save(Continuation{Stage: StageReviewOnly, Pass: base, Base: base}); err != nil {
+		return err
+	}
+	b.Run.Event(map[string]any{"event": "review_only", "review": b.Review, "eligible": true, "tree": base.Tree, "next": "stop"})
+	return nil
 }
 
 // treeDrift states, from observation, how the candidate tree differs from the green tree of
@@ -186,6 +290,8 @@ func (b *Attempt) treeDrift(observed, green string) string {
 // discardReviewEdits puts the checkout back to the green tree of the review's pass: the
 // reviewer's uncommitted modifications, deletions and additions go, in that one step, and
 // the discarded paths are recorded in the run log. The result must be exactly the green tree.
+// It serves only the external review-stage adapter, whose reviewer has no resume capability;
+// the native invalid-verdict retry and review-only resume keep the reviewer's candidate instead.
 func (b *Attempt) discardReviewEdits(inv *invalidReview, current string) ([]string, error) {
 	green := inv.Pass.Tree
 	paths, err := b.repo.RestoreTree(current, green)
@@ -247,8 +353,8 @@ func (b *Attempt) indexIntact() error {
 
 // reviewOnlyRefusal is why the review-only checkpoint cannot start its fresh review ("" when it
 // can): the saved pass must be complete green evidence and its tree the one the checkpoint's
-// retry record concerns. The checkout may differ from that tree only by the stopped reviewer's
-// edits, which the resume discards.
+// retry record concerns. The checkout is the checkpoint's retained candidate, which may differ
+// from that green tree by the stopped reviewer's repair; the resume verifies it before reviewing.
 func (b *Attempt) reviewOnlyRefusal() (string, error) {
 	pass := b.Continuation.Pass
 	if pass != nil && pass.Green && stateComplete(&b.State, pass, b.model) && b.ReviewRetry != nil && b.ReviewRetry.Tree == pass.Tree {
@@ -267,27 +373,25 @@ func (b *Attempt) reviewOnlyRefusal() (string, error) {
 
 // reviewOnlyFresh prepares the explicit resume of a review-only checkpoint: after the ordinary
 // custody checks of Resume (and a saved pass that is the green tree of the retry record), the
-// stopped reviewer's uncommitted edits are discarded and logged; the routing then starts one fresh
-// review of the saved green pass, with no builder round and no verification rerun. An automatic
-// fresh review of this tree is recorded as started; whether another follows is decided by the
-// number of invalid reviews recorded for the tree.
-func (b *Attempt) reviewOnlyFresh() (verify.Pass, error) {
+// retained candidate is verified through ordinary Verify when it differs from that green pass;
+// the routing then starts one fresh review of the verified retained tree, with no builder round
+// and no Shape or Build replay. An unchanged tree with complete reusable green evidence follows
+// the unedited path. A fresh review of this tree is recorded as started; whether another follows
+// is decided by the number of invalid reviews recorded for the tree.
+func (b *Attempt) reviewOnlyFresh(ctx context.Context) (verify.Pass, error) {
 	c := b.Continuation
 	pass := *c.Pass
 	tree, err := snapshotTree(b.repo, b.Start, b.Excluded)
 	if err != nil {
 		return verify.Pass{}, err
 	}
-	if tree != pass.Tree {
-		paths, err := b.discardReviewEdits(&invalidReview{Review: b.Review, Pass: pass}, tree)
-		if err != nil {
-			return verify.Pass{}, core.ResumeRefused("review " + fmt.Sprint(b.Review) + "'s uncommitted edits could not be discarded: " + err.Error())
-		}
-		b.s.Puts(fmt.Sprintf("discarded review %d's uncommitted edits, which are not part of that green candidate: %s", b.Review, strings.Join(paths, ", ")))
+	reviewPass, err := b.verifyRetainedRepair(ctx, pass, tree)
+	if err != nil {
+		return verify.Pass{}, err
 	}
-	// The fresh review judges the saved green pass, as an ordinary Build's review follows its
-	// green pass; the checkpoint's last pass may be a later one of the stopped review's repairs.
-	b.LastPass = &pass
+	// The fresh review judges the verified retained tree, as an ordinary Build's review follows
+	// its green pass; an unchanged tree keeps the saved green pass.
+	b.LastPass = &reviewPass
 	if err := b.Track(); err != nil {
 		return verify.Pass{}, err
 	}
@@ -304,13 +408,13 @@ func (b *Attempt) reviewOnlyFresh() (verify.Pass, error) {
 		from = rr.Invalid[n-1].Review
 	}
 	b.Run.Event(map[string]any{
-		"event": "review_retry", "kind": "resume", "from_review": from, "review": b.Review + 1, "tree": pass.Tree,
+		"event": "review_retry", "kind": "resume", "from_review": from, "review": b.Review + 1, "tree": reviewPass.Tree,
 		"parent": nonNilString(b.Parent), "invalid_reviews": core.NonNil(invalid),
 	})
 	if err := b.Save(c); err != nil {
 		return verify.Pass{}, err
 	}
-	return pass, nil
+	return reviewPass, nil
 }
 
 func nonNilString(s *string) any {

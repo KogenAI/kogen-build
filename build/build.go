@@ -67,6 +67,9 @@ type Attempt struct {
 	env envMemory
 	// invalid is the review that just ended without a valid verdict (review_retry.go).
 	invalid *invalidReview
+	// reviewSeen is the seen tree of the running review session at its last request: the exact
+	// candidate the reviewer owns at its last trusted review boundary (review_retry.go).
+	reviewSeen string
 	// force is the tool the request being sent must call (RequestSpec.ForceTool), so that the
 	// size measured for it is that of the request actually sent.
 	force string

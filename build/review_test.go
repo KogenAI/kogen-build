@@ -1769,8 +1769,8 @@ func TestARetryOfABlockedReviewDeliversCheckoutChangesAndBindsTheVerifiedTree(t 
 	}
 }
 
-// A review resumed at the stage review keeps its saved seen tree: the reviewer's own edit stays
-// bound, and a change made outside before the resume is not approved.
+// A provider interruption binds the reviewer's edit at the review-only checkpoint; outside
+// changes before resume are refused before a fresh review.
 func TestAResumedNativeReviewKeepsItsSeenTree(t *testing.T) {
 	t.Parallel()
 	interrupted := func(t *testing.T) (*env, *fakeProvider, string, string) {
@@ -1783,11 +1783,7 @@ func TestAResumedNativeReviewKeepsItsSeenTree(t *testing.T) {
 		a := e.reviewed()
 		eq(t, "exit", a.exit, 4)
 		id := e.onlyRun()
-		cont, session := sessionOfRun(t, e, id)
-		eq(t, "stage", cont["stage"], any("review"))
-		if session["seen_tree"] == nil || session["seen_tree"] == "" {
-			t.Fatalf("the saved session has no seen tree: %v", session)
-		}
+		eq(t, "stage", e.checkpointStage(id), StageReviewOnly)
 		return e, f, id, start
 	}
 
@@ -1807,20 +1803,10 @@ func TestAResumedNativeReviewKeepsItsSeenTree(t *testing.T) {
 		t.Parallel()
 		e, f, id, start := interrupted(t)
 		e.write("app.txt", "changed outside\n")
-		doc, _ := e.checkpoint(id)
-		tree, err := e.gitRepo().Tree(start, nil)
-		if err != nil {
-			t.Fatal(err)
-		}
-		doc["candidate"] = tree
-		e.writeCheckpoint(id, doc)
-		f.then(submit(f, "approve"), submit(f, "changes", finding("blocking", "stop")))
-		wantStop(t, e.resumeReviewed(id), "candidate/review_blocked")
+		requests := f.count()
+		wantStop(t, e.resumeReviewed(id), "candidate/resume_refused")
 		eq(t, "commits", e.commitsSince(start), "0")
-		reqs := f.reviewRequests()
-		eq(t, "review requests", len(reqs), 4)
-		if feedback := lastUserText(reqs[3]); !strings.HasPrefix(feedback, deliveredHead) || !strings.Contains(feedback, "-reviewer repair\n+changed outside\n") {
-			t.Fatalf("feedback %q", feedback)
-		}
+		eq(t, "no fresh request", f.count(), requests)
+		eq(t, "outside edit retained", e.read("app.txt"), "changed outside\n")
 	})
 }
