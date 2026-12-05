@@ -244,7 +244,7 @@ func TestAccountKeepsTheWholeConfiguredSuiteInOrder(t *testing.T) {
 	t.Parallel()
 	checks := []project.Check{{Name: "a", Run: "a"}, {Name: "b", Run: "b"}, {Name: "c", Run: "c"}}
 	a := &Attempt{State: State{Config: &project.Config{Checks: checks}}}
-	d := reuseDecision{point: checkPoint{tree: "T"}, reused: map[int]checkResult{0: {Name: "a", Output: "recorded"}}}
+	d := reuseDecision{point: checkPoint{tree: "T"}, required: []int{0, 1, 2}, reused: map[int]checkResult{0: {Name: "a", Output: "recorded"}}}
 	// verify ran c then b; c failed, so b did not run.
 	pass := verify.Pass{Tree: "T", Checks: []verify.CommandResult{{Name: "c", Command: "c", Status: 1}},
 		NotRun: []string{"b"}, Failing: []string{"acceptance", "c"}}

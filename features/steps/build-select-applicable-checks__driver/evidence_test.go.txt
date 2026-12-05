@@ -1,0 +1,118 @@
+package build
+
+import (
+	"context"
+	"encoding/json"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"github.com/KogenAI/kogen-coordinator/git"
+	"github.com/KogenAI/kogen-coordinator/project"
+	"github.com/KogenAI/kogen-loop/sys"
+)
+
+// Invoke the native final-verification entry point on an approved fixture without starting a provider, builder or reviewer.
+func TestNativeApplicabilityEvidence(t *testing.T) {
+	must := func(err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	root := physical(t, t.TempDir())
+	aux := physical(t, t.TempDir())
+	trace := filepath.Join(aux, "executed")
+	writeFile(t, trace, "", 0600)
+	env := isolatedEnv("HOME="+aux, "CHECK_TRACE="+trace, "LC_ALL=C")
+	g := func(args ...string) string {
+		t.Helper()
+		cmd := exec.Command("git", args...)
+		cmd.Dir, cmd.Env = root, env
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("git %v: %v: %s", args, err, out)
+		}
+		return strings.TrimSpace(string(out))
+	}
+	put := func(rel, value string) { writeFile(t, filepath.Join(root, rel), value, 0644) }
+	g("init", "-q", "--initial-branch=main")
+	g("config", "user.name", "Local Fixture")
+	g("config", "user.email", "fixture@example.invalid")
+	g("config", "core.hooksPath", aux)
+	put(".gitignore", ".kogen/local/\n")
+	put("cli/entry.go", "before\n")
+	put("backend/api.go", "before\n")
+	put("cli-extra/flag.go", "before\n")
+	config := &project.Config{Acceptance: &project.Acceptance{Run: shellQuote(sharedAccept), StepsDir: "features/steps"}}
+	for _, name := range []string{"cli", "backend", "always"} {
+		config.Checks = append(config.Checks, project.Check{Name: name, Run: "echo " + name + ` >> "$CHECK_TRACE"`})
+	}
+	const policyPath = ".kogen/check-applicability.json"
+	if os.Getenv("APPLICABILITY_POLICY") == "yes" {
+		config.Protect = []string{policyPath}
+		put(policyPath, `{"cli":{"prefixes":["cli"]},"backend":{"prefixes":["backend"]},"always":{"always_required":true}}`+"\n")
+	}
+	put(project.ConfigPath, project.RenderConfig(config))
+	put(project.IntentMDPath(testSlug), "# Verify candidate checks\n\nSlug: fixture\nModel: not applicable — no model\n\nAcceptance:\n- "+project.FeaturePath(testSlug)+"\n")
+	put(project.FeaturePath(testSlug), testFeature)
+	put("app.txt", "baseline\n") // sharedAccept's ordinary green branch
+	g("add", ".")
+	g("-c", "commit.gpgsign=false", "commit", "-qm", "approved baseline")
+	base := g("rev-parse", "HEAD")
+	cfg, err := project.LoadConfig(root)
+	must(err)
+	intent, err := project.LoadIntent(root, testSlug)
+	must(err)
+	baseline, err := project.Baseline(root, testSlug, cfg)
+	must(err)
+	must(project.WriteApproval(root, project.Approval{Slug: testSlug, Base: base, SHA256: project.Hash(root, baseline), Approver: "Local Fixture <fixture@example.invalid>", ApprovedAt: "2026-10-22T00:00:00Z"}))
+	approval, err := project.ReadApproval(root, testSlug)
+	must(err)
+	digests := map[string]string{}
+	for _, rel := range baseline {
+		digests[rel] = fileDigest(root, rel)
+	}
+	changed := strings.Split(os.Getenv("APPLICABILITY_CHANGED"), ",")
+	for _, rel := range changed {
+		put(rel, "candidate\n")
+	}
+	g(append([]string{"add", "--"}, changed...)...)
+	tree := g("write-tree")
+	g("reset", "-q", "HEAD", "--", ".") // Verify sees an unstaged candidate; the expected tree came from Git independently.
+	run, err := StartRun(root)
+	must(err)
+	facts, err := startFacts(root, testSlug, run, cfg, "", "")
+	must(err)
+	a := &Attempt{State: State{Root: root, Slug: testSlug, Start: approval.Base, StartTree: g("rev-parse", "HEAD^{tree}"), Config: cfg, Baseline: baseline, BaselineDigests: digests, Run: run},
+		s: sys.NewWith(env, root), facts: facts, repo: git.New(root, env), intent: intent, model: intent.Model}
+	pass, err := a.Verify(context.Background())
+	must(err)
+	logged, err := os.ReadFile(run.LogPath)
+	must(err)
+	plans := []map[string]any{}
+	for _, line := range strings.Split(strings.TrimSpace(string(logged)), "\n") {
+		var event map[string]any
+		must(json.Unmarshal([]byte(line), &event))
+		if event["event"] == "check_plan" {
+			delete(event, "at")
+			plans = append(plans, event)
+		}
+	}
+	checks := []string{}
+	for _, check := range pass.Checks {
+		checks = append(checks, check.Name)
+	}
+	executed, err := os.ReadFile(trace)
+	must(err)
+	report, err := json.Marshal(map[string]any{
+		"base": approval.Base, "tree": tree, "pass_tree": pass.Tree, "pass_number": pass.N, "plans": plans,
+		"baseline": baseline, "approval_matches": approval.SHA256 == project.Hash(root, baseline),
+		"executions": strings.Fields(string(executed)), "checks": checks,
+		"green": pass.Green, "complete": stateComplete(&a.State, &pass, intent.Model), "not_run": pass.NotRun,
+	})
+	must(err)
+	must(os.WriteFile(os.Getenv("APPLICABILITY_REPORT"), report, 0600))
+}

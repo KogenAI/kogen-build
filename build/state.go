@@ -6,6 +6,7 @@ import (
 	"slices"
 	"strings"
 
+	"github.com/KogenAI/kogen-coordinator/git"
 	"github.com/KogenAI/kogen-coordinator/project"
 	"github.com/KogenAI/kogen-loop/provider"
 	"github.com/KogenAI/kogen-verification/verify"
@@ -107,10 +108,20 @@ func expectedScenarios(s *State) ([]project.Scenario, bool) {
 	return expected, err == nil
 }
 
-// stateComplete is whether a recorded green pass proves every required gate (VER-7).
+// stateComplete is whether a recorded green pass proves every required gate (VER-7): the
+// whole configured suite, or — when the repository opted in to check applicability — exactly
+// the checks the approved policy requires for the pass's own base and tree, recomputed from
+// the policy and Git rather than trusted from a count, a log message or a stored skip claim.
 func stateComplete(s *State, p *verify.Pass, model *project.ModelSpec) bool {
 	expected, ok := expectedScenarios(s)
-	return ok && p.Complete(s.verificationConfig(), expected, model)
+	if !ok {
+		return false
+	}
+	if p.Complete(s.verificationConfig(), expected, model) {
+		return true
+	}
+	sub, err := s.applicableConfig(git.New(s.Root, nil), p.Tree)
+	return err == nil && sub != nil && p.Complete(sub, expected, model)
 }
 
 // validCheckpointState is the structural check of a decoded state against its checkpoint envelope.

@@ -207,23 +207,22 @@ func (b *Attempt) recordPassed(p checkPoint, results []verify.CommandResult) {
 }
 
 // reuseDecision is what a whole-Intent pass decided before it ran: the point it was decided at,
-// the checks reused (by configured index) and the checks to run, targeted first.
+// the required configured indices in configured order, the checks reused (by configured index)
+// and the checks to run, targeted first.
 type reuseDecision struct {
-	point  checkPoint
-	reused map[int]checkResult
-	run    []project.Check
+	point    checkPoint
+	required []int
+	reused   map[int]checkResult
+	run      []project.Check
 }
 
-// decideReuse reuses every check the ledger holds a record of on the pass's tree and
+// decideReuse reuses every required check the ledger holds a record of on the pass's tree and
 // environment, logs each reuse and orders the rest: the checks the last whole-Intent pass
 // failed first, then the others, each in configured order.
-func (b *Attempt) decideReuse() (reuseDecision, error) {
-	p, err := b.checkPoint()
-	if err != nil {
-		return reuseDecision{}, err
-	}
-	d := reuseDecision{point: p, reused: map[int]checkResult{}}
-	for i, c := range b.Config.Checks {
+func (b *Attempt) decideReuse(p checkPoint, required []int) reuseDecision {
+	d := reuseDecision{point: p, required: required, reused: map[int]checkResult{}}
+	for _, i := range required {
+		c := b.Config.Checks[i]
 		if r, ok := b.ledgerFind(c, p.tree, p.envs[i]); ok {
 			d.reused[i] = r
 			key := checkKey(c.Name, c.Run, p.tree, p.envs[i])
@@ -242,19 +241,20 @@ func (b *Attempt) decideReuse() (reuseDecision, error) {
 		}
 	}
 	for _, targeted := range []bool{true, false} {
-		for i, c := range b.Config.Checks {
+		for _, i := range required {
+			c := b.Config.Checks[i]
 			if _, ok := d.reused[i]; !ok && failed[c.Name] == targeted {
 				d.run = append(d.run, c)
 			}
 		}
 	}
-	return d, nil
+	return d
 }
 
 // account is the pass the Build keeps for a pass verify made over the checks of d.run: every
-// configured check in configured order (a reused one as its recorded pass, an executed one as
+// required check in configured order (a reused one as its recorded pass, an executed one as
 // its result, one that neither ran nor was reused absent), and the NotRun, Failing and Green
-// that follow.
+// that follow. A policy skip is not a command result, a reused success or NotRun.
 func (b *Attempt) account(d reuseDecision, pass verify.Pass) verify.Pass {
 	configured := map[string]bool{}
 	for _, c := range b.Config.Checks {
@@ -277,7 +277,8 @@ func (b *Attempt) account(d reuseDecision, pass verify.Pass) verify.Pass {
 	}
 	var checks []verify.CommandResult
 	var absent, red []string
-	for i, c := range b.Config.Checks {
+	for _, i := range d.required {
+		c := b.Config.Checks[i]
 		if r, ok := reused[i]; ok {
 			checks = append(checks, verify.CommandResult{Name: c.Name, Command: c.Run, Output: r.Output})
 			continue
@@ -300,16 +301,23 @@ func (b *Attempt) account(d reuseDecision, pass verify.Pass) verify.Pass {
 	return out
 }
 
-// verifyReusing runs verify over the checks the ledger cannot answer, targeted first, and
-// accounts for the whole configured suite.
+// verifyReusing selects the applicable checks for the candidate tree, records the plan, runs
+// verify over the required checks the ledger cannot answer, targeted first, and accounts for
+// the required suite.
 func (b *Attempt) verifyReusing(ctx context.Context, in verify.Input) (verify.Pass, error) {
 	if b.freshCorrection {
 		b.CheckResults = nil
 	}
-	d, err := b.decideReuse()
+	p, err := b.checkPoint()
 	if err != nil {
 		return verify.Pass{}, err
 	}
+	sel, err := b.checkApplicability(p.tree)
+	if err != nil {
+		return verify.Pass{}, err
+	}
+	b.logCheckPlan(p.tree, sel)
+	d := b.decideReuse(p, sel.required)
 	cfg := *in.Config
 	cfg.Checks = d.run
 	in.Config = &cfg

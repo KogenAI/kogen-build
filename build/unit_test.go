@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"maps"
 	"os"
 	"path/filepath"
 	"strings"
@@ -307,6 +308,54 @@ func TestGreenReuseRequiresCompleteRequiredCleanEvidenceNotAStoredBoolean(t *tes
 	old := bytes.Replace(encodeState(t, st, doc), []byte(`"version":4`), []byte(`"version":2`), 1)
 	if _, why := decodeCheckpoint(old); why != "incompatible checkpoint version 2" {
 		t.Fatalf("version 2: %q", why)
+	}
+	// Check applicability: a narrowed green pass is complete only with ordinary evidence for
+	// every check the approved policy requires for its exact base and tree, never a stored
+	// skip claim, and a plan for one tree cannot make another tree green.
+	f := newApplicabilityFixture(t, applicabilityPolicyJSON, true)
+	ast, adoc := f.checkpointState(t)
+	tree := f.change(t, "cli/entry.go")
+	cli, backend, always := applicabilityResult("cli"), applicabilityResult("backend"), applicabilityResult("always")
+	narrowed := applicabilityPass(t, tree, cli, always)
+	full := applicabilityPass(t, tree, cli, backend, always)
+	notRunClaim := applicabilityPass(t, tree, cli, always)
+	notRunClaim.NotRun = []string{"backend"}
+	for _, name := range []string{"last_pass", "continuation"} {
+		place := func(s *State, p verify.Pass) {
+			switch name {
+			case "last_pass":
+				s.LastPass = &p
+			default:
+				s.Continuation = Continuation{Stage: StageReview, Pass: &p, Review: session}
+				s.LastPass = nil
+			}
+		}
+		for what, p := range map[string]verify.Pass{"the required subset": narrowed, "the full suite": full} {
+			s := *ast
+			place(&s, p)
+			if _, why := decodeCheckpoint(encodeState(t, &s, adoc)); why != "" {
+				t.Errorf("%s: complete applicability evidence (%s) refused: %s", name, what, why)
+			}
+		}
+		for what, p := range map[string]verify.Pass{
+			"a missing required check":        applicabilityPass(t, tree, cli),
+			"a skip stored as not run":        notRunClaim,
+			"the same checks on another tree": applicabilityPass(t, ast.StartTree, cli, always),
+		} {
+			s := *ast
+			place(&s, p)
+			if _, why := decodeCheckpoint(encodeState(t, &s, adoc)); why == "" {
+				t.Errorf("%s: incomplete applicability evidence (%s) accepted", name, what)
+			}
+		}
+		// An unbound policy cannot narrow saved evidence.
+		s := *ast
+		s.BaselineDigests = maps.Clone(ast.BaselineDigests)
+		s.BaselineDigests[checkApplicabilityPath] = strings.Repeat("0", 64)
+		place(&s, narrowed)
+		if _, why := decodeCheckpoint(encodeState(t, &s, adoc)); why == "" {
+			t.Errorf("%s: narrowed evidence with an unbound policy accepted", name)
+		}
 	}
 }
 
