@@ -21,8 +21,20 @@ var _ route.Steps[verify.Pass, Approved] = steps{}
 // Verify is the whole-Intent pass. A builder pass (after a builder round) is also checked for a
 // repeated host or base failure; a pass that only restarts verification after a drifted review
 // is not. A red pass goes back to the builder as its feedback, with the unmoved-failing-set notice when it applies.
+// After a builder round, the affected commands of the checks (project.Check.Affected) run first when the Build
+// has no declared stages: a red affected pass is that feedback and the whole gate does not run; a green one is
+// followed by the whole gate, which stays mandatory before review and commit.
 func (s steps) Verify(ctx context.Context, builderPass bool) (verify.Pass, bool, string, error) {
 	b := s.b
+	if builderPass {
+		pass, feedback, red, err := b.affectedFirst(ctx)
+		if err != nil {
+			return verify.Pass{}, false, "", err
+		}
+		if red {
+			return pass, false, feedback, nil
+		}
+	}
 	pass, err := b.Verify(ctx)
 	if err != nil {
 		return verify.Pass{}, false, "", err
