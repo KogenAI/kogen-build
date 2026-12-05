@@ -81,6 +81,7 @@ func TestBuildPhaseElapsedProgress(t *testing.T) {
 		"kogen: building (round 1) — Read input.txt ok\n" +
 		"kogen: building (round 1) — Bash failed\n" +
 		"kogen: verifying (pass 1) (205 s)\n" +
+		"kogen: test passed (0 s)\n" +
 		"kogen: pass 1: all checks passed (205 s)\n" +
 		"kogen: reviewing (review 1) (205 s)\n" +
 		"kogen: review 1: approve, 0 blocking (223 s)\n" +
