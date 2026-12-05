@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -341,6 +342,75 @@ func TestProviderRequireLogin(t *testing.T) {
 	err = provider.RequireLogin(home, []provider.Role{chatgptRole, {Provider: "anthropic", Model: "claude-sonnet-5-5"}})
 	if e, ok := sys.AsError(err); !ok || e.Class != "provider" || e.Reason != "login" || e.Exit != 4 {
 		t.Errorf("provider.RequireLogin of a role that has no login = %v", err)
+	}
+}
+
+// After RequireLogin a fresh Build checks each native role's saved sign-in through the
+// credential path, never a model request (build/build.go checkLogins): a fresh login needs
+// no traffic at all, and a login expiring within 60 seconds is refreshed at the token
+// endpoint; a refused refresh keeps the saved login and is the credential path's own
+// provider/login exit 4 with the sign-in guidance and the authentication diagnostics.
+func TestProviderClientCheckLogin(t *testing.T) {
+	var _ func(*provider.Client, context.Context, *sys.Session, provider.Role) error = (*provider.Client).CheckLogin
+
+	// A fresh saved login supplies a token without any request.
+	c, s, f, _ := chatgptWorld(t)
+	if err := c.CheckLogin(context.Background(), s, chatgptRole); err != nil {
+		t.Fatalf("provider.Client.CheckLogin of a fresh login: %v", err)
+	}
+	if paths, _ := f.seen(); len(paths) != 0 {
+		t.Errorf("provider.Client.CheckLogin of a fresh login sent %v", paths)
+	}
+
+	// An expired login is refreshed; a refused refresh sends only the token request.
+	var mu sync.Mutex
+	var paths []string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		paths = append(paths, r.Method+" "+r.URL.Path)
+		mu.Unlock()
+		if r.Method == http.MethodPost && r.URL.Path == "/api/accounts/oauth/token" && r.PostFormValue("grant_type") == "refresh_token" {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusBadRequest)
+			w.Write([]byte(`{"error":"invalid_grant"}`))
+			return
+		}
+		http.NotFound(w, r)
+	}))
+	t.Cleanup(srv.Close)
+	s2, _, home := newSession(t, "KOGEN_PROVIDER_URL="+srv.URL, "KOGEN_AUTH_URL="+srv.URL)
+	seedChatGPT(t, home)
+	chat := filepath.Join(home, ".kogen", "credentials", "chatgpt.json")
+	writeFile(t, chat, jsonText(t, map[string]any{
+		"client_id": "oaiapp_fake", "access_token": "fake-access-token", "refresh_token": "fake-refresh-token",
+		"expires_at": time.Now().Unix() - 3600,
+	}), 0o600)
+	c2 := provider.NewClient(fixtureVersion)
+	c2.Sleep = noWait
+	err := c2.CheckLogin(context.Background(), s2, chatgptRole)
+	e, ok := sys.AsError(err)
+	if !ok || e.Class != "provider" || e.Reason != "login" || e.Exit != 4 ||
+		e.Detail != "the ChatGPT sign-in was rejected; run kogen provider login chatgpt" {
+		t.Fatalf("provider.Client.CheckLogin of a refused refresh = %v", err)
+	}
+	auth, _ := e.ProviderFailure["authentication"].(map[string]any)
+	if auth["route"] != "chatgpt_oauth" || auth["refresh_outcome"] != "refused" || auth["failure_class"] != "invalid_grant" ||
+		auth["http_status"] != int64(400) || auth["reauthorization_required"] != true {
+		t.Errorf("authentication diagnostics of a refused refresh = %v", e.ProviderFailure)
+	}
+	mu.Lock()
+	got := append([]string(nil), paths...)
+	mu.Unlock()
+	if !reflect.DeepEqual(got, []string{"POST /api/accounts/oauth/token"}) {
+		t.Errorf("provider.Client.CheckLogin of a refused refresh sent %v", got)
+	}
+	var saved map[string]any
+	b, readErr := os.ReadFile(chat)
+	if readErr != nil || json.Unmarshal(b, &saved) != nil {
+		t.Fatalf("saved login after a refused refresh: %v", readErr)
+	}
+	if saved["access_token"] != "fake-access-token" || saved["refresh_token"] != "fake-refresh-token" {
+		t.Errorf("a refused refresh changed the saved login: %v", saved)
 	}
 }
 

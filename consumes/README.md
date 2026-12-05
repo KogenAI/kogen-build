@@ -381,6 +381,7 @@ it (the tests that assert it, and any that only arrange another assertion with i
 | `provider.CacheState.Valid` | TestProviderCacheKeepsConversationStates, TestProviderCacheStateCheckpointForm |
 | `provider.Client` | TestProviderClientBodyOfARequest, TestProviderRespondAnswersAndReportsAttempts |
 | `provider.Client.Body` | TestProviderCacheKeepsConversationStates, TestProviderClientBodyOfARequest, TestProviderNewCacheIDAndMaxCacheID, TestToolsMeasureAgainstTheInputBudget |
+| `provider.Client.CheckLogin` | TestProviderClientCheckLogin |
 | `provider.Client.Respond` | TestProviderClientResponseBudget, TestProviderRespondAnswersAndReportsAttempts, TestProviderRespondFailures, TestProviderRespondInterruptAndUnsupportedToolChoice, TestProviderRespondRemembersARefusedCacheKey |
 | `provider.Client.ResponseBudget` | TestProviderClientResponseBudget |
 | `provider.ContractBlocks` | TestProviderContractBlocks |

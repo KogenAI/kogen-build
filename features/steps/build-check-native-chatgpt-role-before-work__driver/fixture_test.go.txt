@@ -1,0 +1,128 @@
+package build
+
+import (
+	"encoding/json"
+	"errors"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/KogenAI/kogen-coordinator/project"
+	"github.com/KogenAI/kogen-loop/sys"
+)
+
+// Interrupt only after Build reports that it has finished its baseline. The
+// marker from the actual check command is the independent baseline witness.
+type loginFixtureStop struct{ s *sys.Session }
+
+func (w loginFixtureStop) Write(p []byte) (int, error) {
+	if string(p) == "building "+testSlug+"\n" {
+		w.s.Interrupt("SIGINT")
+	}
+	return len(p), nil
+}
+
+func TestNativeCredentialGateFixture(t *testing.T) {
+	expiresIn, otherRole := int64(-3600), "build"
+	mode := os.Getenv("NATIVE_CREDENTIAL_FIXTURE")
+	switch mode {
+	case "refused", "accepted":
+	case "fresh":
+		expiresIn = 3600
+	case "near-expiry-build":
+		expiresIn, otherRole = 30, "review"
+	case "missing-review":
+		otherRole = "review"
+	default:
+		t.Fatalf("unknown fixture %q", mode)
+	}
+	e := newEnv(t, func(cfg *project.Config) {
+		cfg.Checks = []project.Check{{Name: "witness", Run: `printf 'baseline\n' >> "$HOME/baseline"`}}
+	})
+	e.setRole(otherRole, "  "+otherRole+": {provider: anthropic, model: claude-sonnet-5-5, effort: high}\n")
+	e.run("git", "commit", "-qm", "fixture model roles")
+	e.approve()
+	stamp := filepath.Join(e.home, "baseline")
+	credDir := filepath.Join(e.home, ".kogen", "credentials")
+	if err := os.MkdirAll(credDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if mode != "missing-review" {
+		writeFile(t, filepath.Join(credDir, "anthropic.json"), `{"provider":"anthropic","api_key":"sk-ant-FIXTURE-KEY"}`, 0o600)
+	}
+	now := time.Now()
+	chat := filepath.Join(credDir, "chatgpt.json")
+	writeFile(t, chat, jsonText(map[string]any{
+		"client_id": "oaiapp_fixture", "access_token": "fake-access-token",
+		"refresh_token": "fake-refresh-token", "expires_at": now.Unix() + expiresIn,
+	}), 0o600)
+
+	type request struct {
+		Refresh       bool `json:"refresh"`
+		AfterBaseline bool `json:"after_baseline"`
+	}
+	traffic := []request{}
+	var mu sync.Mutex
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, err := os.Stat(stamp)
+		if err != nil && !errors.Is(err, os.ErrNotExist) {
+			t.Errorf("baseline witness stat: %v", err)
+		}
+		entry := request{
+			Refresh:       r.URL.Path == "/api/accounts/oauth/token" && r.Method == http.MethodPost && r.PostFormValue("grant_type") == "refresh_token",
+			AfterBaseline: err == nil,
+		}
+		mu.Lock()
+		traffic = append(traffic, entry)
+		mu.Unlock()
+		if !entry.Refresh {
+			refused()(w, r)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		if mode == "refused" {
+			w.WriteHeader(400)
+			io.WriteString(w, `{"error":"invalid_grant"}`)
+			return
+		}
+		io.WriteString(w, `{"access_token":"rotated-access","refresh_token":"rotated-refresh","expires_in":3600}`)
+	}))
+	defer server.Close()
+	s := sys.NewWith(isolatedEnv("HOME="+e.home, "KOGEN_AUTH_URL="+server.URL, "KOGEN_PROVIDER_URL="+server.URL, "KOGEN_BASELINE_REUSE=off"), e.root)
+	s.Stdout = loginFixtureStop{s}
+	deps := e.deps()
+	deps.Reviewer = nil
+	deps.Client.Now = func() time.Time { return now }
+	exit, err := Build(s.Context(), s, Input{Deps: deps, Project: e.root, Slug: testSlug})
+	server.Close()
+
+	marker, markerErr := os.ReadFile(stamp)
+	if markerErr != nil && !errors.Is(markerErr, os.ErrNotExist) {
+		t.Fatal(markerErr)
+	}
+	var saved map[string]any
+	bytes, readErr := os.ReadFile(chat)
+	if readErr != nil {
+		t.Fatal(readErr)
+	}
+	if err := json.Unmarshal(bytes, &saved); err != nil {
+		t.Fatal(err)
+	}
+	seen := map[string]any{
+		"baseline": string(marker), "traffic": traffic, "exit": exit,
+		"rotated": saved["access_token"] == "rotated-access" && saved["refresh_token"] == "rotated-refresh",
+	}
+	if e, ok := sys.AsError(err); ok {
+		seen["error"] = map[string]string{"category": e.Class, "kind": e.Reason, "message": e.Detail}
+	} else if err != nil {
+		seen["error"] = err.Error()
+	}
+	if err := os.WriteFile(os.Getenv("NATIVE_CREDENTIAL_OBSERVATION"), []byte(jsonText(seen)), 0o600); err != nil {
+		t.Fatal(err)
+	}
+}

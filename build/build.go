@@ -246,17 +246,41 @@ func cleanPaths(repo *git.Repo, intent *project.Intent) ([]string, error) {
 	return excluded, nil
 }
 
+// buildRoleNames are the configured model roles a Build signs in with, in order: the
+// builder's then the review's.
+var buildRoleNames = []string{"build", "review"}
+
 // buildRoles are the provider roles a Build signs in with: the review's, and the builder's
 // unless an external executor serves it (it uses its own sign-in, never a Kogen provider's).
 func buildRoles(cfg *project.Config) []provider.Role {
 	var roles []provider.Role
-	if role := cfg.Models["build"]; !role.External() {
-		roles = append(roles, providerRole(role))
-	}
-	if role := cfg.Models["review"]; !role.External() {
-		roles = append(roles, providerRole(role))
+	for _, name := range buildRoleNames {
+		if role := cfg.Models[name]; !role.External() {
+			roles = append(roles, providerRole(role))
+		}
 	}
 	return roles
+}
+
+// checkLogins checks each pending native role's saved sign-in through the producer's
+// credential path, in buildRoles order and without a model request: a fresh login needs no
+// traffic, one near expiry is refreshed and saved, and the first failure stops the Build
+// before its baseline. A login refusal keeps the producer's error and names the configured
+// role; every other error passes through unchanged.
+func checkLogins(ctx context.Context, s *sys.Session, c *provider.Client, cfg *project.Config) error {
+	for _, name := range buildRoleNames {
+		role := cfg.Models[name]
+		if role.External() {
+			continue
+		}
+		if err := c.CheckLogin(ctx, s, providerRole(role)); err != nil {
+			if e, ok := sys.AsError(err); ok && e.Class == "provider" && e.Reason == "login" {
+				e.Detail += " (" + name + " role)"
+			}
+			return err
+		}
+	}
+	return nil
 }
 
 func checked(ctx context.Context, s *sys.Session, in Input, repo *git.Repo, cfg *project.Config, start string, out **Attempt) error {
@@ -317,6 +341,9 @@ func checked(ctx context.Context, s *sys.Session, in Input, repo *git.Repo, cfg 
 		in.Deps.Reviewer = reviewer
 	}
 	if err := provider.RequireLogin(s.Getenv("HOME"), buildRoles(cfg)); err != nil {
+		return err
+	}
+	if err := checkLogins(ctx, s, in.Deps.Client, cfg); err != nil {
 		return err
 	}
 	if err := verify.RequireTools(s, in.Tools, root, cfg, false); err != nil {

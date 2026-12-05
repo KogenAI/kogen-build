@@ -1,0 +1,131 @@
+{
+  "bad": {
+    "accepted": {
+      "baseline": "",
+      "error": {
+        "category": "provider",
+        "kind": "login",
+        "message": "refresh accepted but Build stopped"
+      },
+      "exit": 4,
+      "rotated": true,
+      "traffic": [
+        {
+          "after_baseline": false,
+          "refresh": true
+        }
+      ]
+    },
+    "fresh": {
+      "baseline": "baseline\n",
+      "error": "interrupted by SIGINT",
+      "exit": 130,
+      "rotated": false,
+      "traffic": [
+        {
+          "after_baseline": false,
+          "refresh": false
+        }
+      ]
+    },
+    "missing-review": {
+      "baseline": "",
+      "error": {
+        "category": "provider",
+        "kind": "login",
+        "message": "review role: no usable Anthropic key; run kogen provider login anthropic"
+      },
+      "exit": 4,
+      "rotated": true,
+      "traffic": [
+        {
+          "after_baseline": false,
+          "refresh": true
+        }
+      ]
+    },
+    "near-expiry-build": {
+      "baseline": "baseline\n",
+      "error": "interrupted by SIGINT",
+      "exit": 130,
+      "rotated": false,
+      "traffic": []
+    },
+    "refused": {
+      "baseline": "",
+      "error": {
+        "category": "provider",
+        "kind": "login",
+        "message": "the ChatGPT sign-in was rejected; run kogen provider login chatgpt"
+      },
+      "exit": 4,
+      "rotated": false,
+      "traffic": [
+        {
+          "after_baseline": false,
+          "refresh": true
+        }
+      ]
+    }
+  },
+  "good": {
+    "accepted": {
+      "baseline": "baseline\n",
+      "error": "interrupted by SIGINT",
+      "exit": 130,
+      "rotated": true,
+      "traffic": [
+        {
+          "after_baseline": false,
+          "refresh": true
+        }
+      ]
+    },
+    "fresh": {
+      "baseline": "baseline\n",
+      "error": "interrupted by SIGINT",
+      "exit": 130,
+      "rotated": false,
+      "traffic": []
+    },
+    "missing-review": {
+      "baseline": "",
+      "error": {
+        "category": "provider",
+        "kind": "login",
+        "message": "no usable Anthropic key; run kogen provider login anthropic"
+      },
+      "exit": 4,
+      "rotated": false,
+      "traffic": []
+    },
+    "near-expiry-build": {
+      "baseline": "baseline\n",
+      "error": "interrupted by SIGINT",
+      "exit": 130,
+      "rotated": true,
+      "traffic": [
+        {
+          "after_baseline": false,
+          "refresh": true
+        }
+      ]
+    },
+    "refused": {
+      "baseline": "",
+      "error": {
+        "category": "provider",
+        "kind": "login",
+        "message": "review role: the ChatGPT sign-in was rejected; run kogen provider login chatgpt"
+      },
+      "exit": 4,
+      "rotated": false,
+      "traffic": [
+        {
+          "after_baseline": false,
+          "refresh": true
+        }
+      ]
+    }
+  }
+}
