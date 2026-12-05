@@ -14,12 +14,10 @@ import (
 	"github.com/KogenAI/kogen-verification/verify"
 )
 
-// The baseline reuse shadow only observes. For each check the baseline runs, it asks whether
+// The baseline reuse shadow supplies optional baseline reuse evidence. It looks for
 // an earlier green result of the same check (same command, start tree and check environment, by
-// Verification's reuse key) could have been reused, still runs the check exactly as before and
-// logs one reuse_shadow event. It keeps the receipts that make a later Build's answer possible.
-// No check is skipped and nothing here changes a verdict, an order, an exit code or another
-// event; a failure of the shadow is logged once as reuse_shadow_unavailable and nothing more.
+// Verification's reuse key) exists. For checks still executed, it logs one reuse_shadow event and collects receipts.
+// A failure of the shadow is logged once as reuse_shadow_unavailable.
 
 const (
 	reuseReceiptFile  = "kogen-reuse-shadow"

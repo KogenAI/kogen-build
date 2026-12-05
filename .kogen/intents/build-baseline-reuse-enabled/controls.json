@@ -1,0 +1,84 @@
+{
+  "correct": {
+    "files": {
+      "build/baseline.go": {
+        "patch": "--- a/build/baseline.go\n+++ b/build/baseline.go\n@@ -11,7 +11,7 @@\n \t\"github.com/KogenAI/kogen-verification/verify\"\n )\n \n-// The check baseline (AUT-5): every configured check, run in configured order on the\n+// The check baseline (AUT-5): every configured check, evaluated in configured order on the\n // unchanged tree before the builder edits anything. A nonzero exit is recorded evidence, not a\n // refusal and never a waiver: the whole-Intent gate still requires every check to pass before\n // landing. Execution errors, interrupts and missing tools keep their own stops.\n@@ -77,7 +77,7 @@\n \t}\n }\n \n-// recordBaseline runs every configured check once on the unchanged tree and keeps each\n+// recordBaseline evaluates every configured check on the unchanged tree and keeps each\n // name, command, exit status and output, in order. A check that exits nonzero does not stop\n // the collection. Only an execution error (or an interrupt) does.\n func (b *Attempt) recordBaseline(ctx context.Context) error {\n@@ -85,7 +85,7 @@\n \tbegan := time.Now()\n \ttimings := []any{}\n \t// The tree and environment of the baseline's checks, before the first and after the last, and\n-\t// the checks that executed (not reused through the per-base evidence) and exited 0. They\n+\t// the checks that executed (not reused from a receipt) and exited 0. They\n \t// enter the ledger only when nothing moved while the checks ran.\n \tvar before checkPoint\n \tpointKnown := false\n@@ -99,27 +99,21 @@\n \tif len(b.Config.Checks) > 0 {\n \t\tshadow = b.reuseShadowBegin(before.tree)\n \t}\n-\tfor i, c := range b.Config.Checks {\n+\tfor _, c := range b.Config.Checks {\n \t\tif err := ctx.Err(); err != nil {\n \t\t\treturn err\n \t\t}\n-\t\tvar digest, dir string\n-\t\tif c.Run == \":\" {\n-\t\t\tvar err error\n-\t\t\tdigest, dir, err = baselineIdentity(b.Root, b.Config.Checks)\n-\t\t\tif err == nil {\n-\t\t\t\tif e, ok := readBaselineEvidence(dir, digest, i, c.Name); ok {\n-\t\t\t\t\tif again, _, err := baselineIdentity(b.Root, b.Config.Checks); err == nil && again == digest {\n-\t\t\t\t\t\tb.Run.Event(map[string]any{\"event\": \"baseline_reuse\", \"name\": c.Name, \"identity\": digest, \"evidence\": e.Reference})\n-\t\t\t\t\t\tb.CheckBaseline = append(b.CheckBaseline, verify.CommandResult{Name: c.Name, Command: c.Run})\n-\t\t\t\t\t\tcontinue\n-\t\t\t\t\t}\n-\t\t\t\t}\n-\t\t\t}\n+\t\tprobe := shadow.probe(c.Run)\n+\t\tif b.s.Getenv(\"KOGEN_BASELINE_REUSE\") != \"off\" && probe.hit != nil && !b.reuseShadowOff() {\n+\t\t\tb.Run.Event(map[string]any{\"event\": \"baseline_reuse_receipt\", \"name\": c.Name,\n+\t\t\t\t\"reuse_sha256\": probe.key, \"receipt\": probe.hit.Log, \"saved_wall_ms\": probe.hit.WallMS})\n+\t\t\tb.CheckBaseline = append(b.CheckBaseline, verify.CommandResult{Name: c.Name, Command: c.Run})\n+\t\t\twhen := isoTime(time.Now())\n+\t\t\ttimings = append(timings, map[string]any{\"name\": c.Name, \"started_at\": when, \"ended_at\": when, \"wall_ms\": 0})\n+\t\t\tcontinue\n \t\t}\n \t\tb.s.Progress(b.phaseProgress(\"kogen: checking \" + c.Name + \" before the Build changes anything\"))\n \t\tb.baselineRunning = &baselineRunning{name: c.Name, command: c.Run, started: time.Now()}\n-\t\tprobe := shadow.probe(c.Run)\n \t\tb.Run.Event(map[string]any{\"event\": \"command\", \"name\": c.Name, \"command\": c.Run, \"before_change\": true})\n \t\tstarted := time.Now()\n \t\tb.baselineRunning.started = started\n@@ -142,12 +136,6 @@\n \t\tresult := verify.CommandResult{Name: c.Name, Command: c.Run, Status: r.Status, Output: verify.Cap(r.Output)}\n \t\tb.CheckBaseline = append(b.CheckBaseline, result)\n \t\texecuted = append(executed, result)\n-\t\tif c.Run == \":\" && digest != \"\" && ctx.Err() == nil && b.Run != nil && b.Run.LogErr() == nil {\n-\t\t\tif after, _, err := baselineIdentity(b.Root, b.Config.Checks); err == nil && after == digest {\n-\t\t\t\tstatus, output := 0, \"\"\n-\t\t\t\tpublishBaselineEvidence(dir, baselineEvidence{Version: 2, Complete: true, Command: c.Run, Status: &status, Output: &output, Position: &i, Identity: digest, Index: i, Name: c.Name, Reference: b.Run.LogPath})\n-\t\t\t}\n-\t\t}\n \t}\n \tif pointKnown {\n \t\tif after, err := b.checkPoint(); err == nil && after.equal(before) {\n"
+      },
+      "build/reuse_shadow.go": {
+        "patch": "--- a/build/reuse_shadow.go\n+++ b/build/reuse_shadow.go\n@@ -14,12 +14,10 @@\n \t\"github.com/KogenAI/kogen-verification/verify\"\n )\n \n-// The baseline reuse shadow only observes. For each check the baseline runs, it asks whether\n+// The baseline reuse shadow supplies optional baseline reuse evidence. It looks for\n // an earlier green result of the same check (same command, start tree and check environment, by\n-// Verification's reuse key) could have been reused, still runs the check exactly as before and\n-// logs one reuse_shadow event. It keeps the receipts that make a later Build's answer possible.\n-// No check is skipped and nothing here changes a verdict, an order, an exit code or another\n-// event; a failure of the shadow is logged once as reuse_shadow_unavailable and nothing more.\n+// Verification's reuse key) exists. For checks still executed, it logs one reuse_shadow event and collects receipts.\n+// A failure of the shadow is logged once as reuse_shadow_unavailable.\n \n const (\n \treuseReceiptFile  = \"kogen-reuse-shadow\"\n"
+      }
+    }
+  },
+  "wrong": [
+    {
+      "name": "matching green check still executes",
+      "scenario": "Green receipt reused",
+      "step": "Then build-baseline-reuse-enabled: two Builds using echo ran >> marker leave one line; the second logs baseline_reuse_receipt with the check name, matching reuse_sha256, first log path and saved_wall_ms, no command event, no failure in baseline_checks and no new receipt",
+      "files": {
+        "build/baseline.go": {
+          "patch": "--- a/build/baseline.go\n+++ b/build/baseline.go\n@@ -104,7 +104,7 @@\n \t\t\treturn err\n \t\t}\n \t\tprobe := shadow.probe(c.Run)\n-\t\tif b.s.Getenv(\"KOGEN_BASELINE_REUSE\") != \"off\" && probe.hit != nil && !b.reuseShadowOff() {\n+\t\tif b.s.Getenv(\"KOGEN_BASELINE_REUSE\") != \"off\" && probe.hit == nil && false && !b.reuseShadowOff() {\n \t\t\tb.Run.Event(map[string]any{\"event\": \"baseline_reuse_receipt\", \"name\": c.Name,\n \t\t\t\t\"reuse_sha256\": probe.key, \"receipt\": probe.hit.Log, \"saved_wall_ms\": probe.hit.WallMS})\n \t\t\tb.CheckBaseline = append(b.CheckBaseline, verify.CommandResult{Name: c.Name, Command: c.Run})\n"
+        }
+      }
+    },
+    {
+      "name": "ignore command in the key",
+      "scenario": "Changed inputs rerun",
+      "step": "Then build-baseline-reuse-enabled: with an earlier green receipt the changed input runs the check once, emits command and reuse_shadow with would_reuse false, and emits no baseline_reuse_receipt",
+      "files": {
+        "build/reuse_shadow.go": {
+          "patch": "--- a/build/reuse_shadow.go\n+++ b/build/reuse_shadow.go\n@@ -234,7 +234,7 @@\n \tif sh == nil {\n \t\treturn shadowProbe{}\n \t}\n-\tp := shadowProbe{key: sh.snapshot.Key(command)}\n+\tp := shadowProbe{key: sh.snapshot.Key(\"\")}\n \tfor i := len(sh.receipts) - 1; i >= 0; i-- {\n \t\tif r := sh.receipts[i]; r.Key == p.key && r.Status == 0 {\n \t\t\tp.hit = &sh.receipts[i]\n"
+        }
+      }
+    },
+    {
+      "name": "key only on the command",
+      "scenario": "Changed inputs rerun",
+      "step": "Then build-baseline-reuse-enabled: with an earlier green receipt the changed input runs the check once, emits command and reuse_shadow with would_reuse false, and emits no baseline_reuse_receipt",
+      "files": {
+        "build/reuse_shadow.go": {
+          "patch": "--- a/build/reuse_shadow.go\n+++ b/build/reuse_shadow.go\n@@ -234,7 +234,7 @@\n \tif sh == nil {\n \t\treturn shadowProbe{}\n \t}\n-\tp := shadowProbe{key: sh.snapshot.Key(command)}\n+\tp := shadowProbe{key: fmt.Sprintf(\"%064x\", []byte(command))}\n \tfor i := len(sh.receipts) - 1; i >= 0; i-- {\n \t\tif r := sh.receipts[i]; r.Key == p.key && r.Status == 0 {\n \t\t\tp.hit = &sh.receipts[i]\n"
+        }
+      }
+    },
+    {
+      "name": "reuse a failed receipt",
+      "scenario": "A failed receipt is never reused",
+      "step": "Then build-baseline-reuse-enabled: with only a matching status-1 receipt the check runs and command_result records its actual status 1, without baseline_reuse_receipt",
+      "files": {
+        "build/reuse_shadow.go": {
+          "patch": "--- a/build/reuse_shadow.go\n+++ b/build/reuse_shadow.go\n@@ -236,7 +236,7 @@\n \t}\n \tp := shadowProbe{key: sh.snapshot.Key(command)}\n \tfor i := len(sh.receipts) - 1; i >= 0; i-- {\n-\t\tif r := sh.receipts[i]; r.Key == p.key && r.Status == 0 {\n+\t\tif r := sh.receipts[i]; r.Key == p.key {\n \t\t\tp.hit = &sh.receipts[i]\n \t\t\tbreak\n \t\t}\n"
+        }
+      }
+    },
+    {
+      "name": "ignore the off switch",
+      "scenario": "Switch and unavailable shadow",
+      "step": "Then build-baseline-reuse-enabled: with KOGEN_BASELINE_REUSE=off and a matching green receipt the check runs and reuse_shadow reports would_reuse true, without baseline_reuse_receipt",
+      "files": {
+        "build/baseline.go": {
+          "patch": "--- a/build/baseline.go\n+++ b/build/baseline.go\n@@ -104,7 +104,7 @@\n \t\t\treturn err\n \t\t}\n \t\tprobe := shadow.probe(c.Run)\n-\t\tif b.s.Getenv(\"KOGEN_BASELINE_REUSE\") != \"off\" && probe.hit != nil && !b.reuseShadowOff() {\n+\t\tif probe.hit != nil && !b.reuseShadowOff() {\n \t\t\tb.Run.Event(map[string]any{\"event\": \"baseline_reuse_receipt\", \"name\": c.Name,\n \t\t\t\t\"reuse_sha256\": probe.key, \"receipt\": probe.hit.Log, \"saved_wall_ms\": probe.hit.WallMS})\n \t\t\tb.CheckBaseline = append(b.CheckBaseline, verify.CommandResult{Name: c.Name, Command: c.Run})\n"
+        }
+      }
+    },
+    {
+      "name": "silently salvage green from corrupt file",
+      "scenario": "Switch and unavailable shadow",
+      "step": "Then build-baseline-reuse-enabled: when kogen-reuse-shadow holds a matching green line followed by corrupt data the check runs with one reuse_shadow_unavailable event with a non-empty reason and no baseline_reuse_receipt",
+      "files": {
+        "build/reuse_shadow.go": {
+          "patch": "--- a/build/reuse_shadow.go\n+++ b/build/reuse_shadow.go\n@@ -133,7 +133,7 @@\n \t\t\tLog    *string `json:\"log\"`\n \t\t}\n \t\tif err := json.Unmarshal(line, &fields); err != nil || fields.Key == nil || fields.Name == nil || fields.Status == nil || fields.WallMS == nil || fields.Source == nil || fields.Log == nil || *fields.Key == \"\" || *fields.Name == \"\" || *fields.Source == \"\" || *fields.Log == \"\" {\n-\t\t\treturn nil, fmt.Errorf(\"receipt file %s is corrupt at line %d\", path, n+1)\n+\t\t\treturn out, nil\n \t\t}\n \t\tout = append(out, reuseReceipt{Key: *fields.Key, Name: *fields.Name, Status: *fields.Status, WallMS: *fields.WallMS, Source: *fields.Source, Log: *fields.Log})\n \t}\n"
+        }
+      }
+    },
+    {
+      "name": "wrong saved wall time",
+      "scenario": "Green receipt reused",
+      "step": "Then build-baseline-reuse-enabled: two Builds using echo ran >> marker leave one line; the second logs baseline_reuse_receipt with the check name, matching reuse_sha256, first log path and saved_wall_ms, no command event, no failure in baseline_checks and no new receipt",
+      "files": {
+        "build/baseline.go": {
+          "patch": "--- a/build/baseline.go\n+++ b/build/baseline.go\n@@ -106,7 +106,7 @@\n \t\tprobe := shadow.probe(c.Run)\n \t\tif b.s.Getenv(\"KOGEN_BASELINE_REUSE\") != \"off\" && probe.hit != nil && !b.reuseShadowOff() {\n \t\t\tb.Run.Event(map[string]any{\"event\": \"baseline_reuse_receipt\", \"name\": c.Name,\n-\t\t\t\t\"reuse_sha256\": probe.key, \"receipt\": probe.hit.Log, \"saved_wall_ms\": probe.hit.WallMS})\n+\t\t\t\t\"reuse_sha256\": probe.key, \"receipt\": probe.hit.Log, \"saved_wall_ms\": probe.hit.WallMS + 1})\n \t\t\tb.CheckBaseline = append(b.CheckBaseline, verify.CommandResult{Name: c.Name, Command: c.Run})\n \t\t\twhen := isoTime(time.Now())\n \t\t\ttimings = append(timings, map[string]any{\"name\": c.Name, \"started_at\": when, \"ended_at\": when, \"wall_ms\": 0})\n"
+        }
+      }
+    }
+  ]
+}

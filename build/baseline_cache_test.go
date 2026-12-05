@@ -66,6 +66,8 @@ func TestBaselineCacheTreeAndCustody(t *testing.T) {
 
 }
 
+// Every configured check executes once on the first baseline and is reused from its green
+// receipt on the second, in configured order; the reused pass carries no command time.
 func TestBaselinePerBaseEligibility(t *testing.T) {
 	t.Parallel()
 	commands := []string{":", " :", ": ", "true", "sh -c :", ":; :", "date >/dev/null", "test -e /dev/null"}
@@ -79,10 +81,13 @@ func TestBaselinePerBaseEligibility(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	a := &Attempt{State: State{Root: e.root, Config: &project.Config{Checks: checks}, Run: run}, s: session}
+	a := &Attempt{State: State{Root: e.root, Start: e.head(), Config: &project.Config{Checks: checks}, Run: run}, s: session}
 	for i := 0; i < 2; i++ {
 		if err := a.recordBaseline(context.Background()); err != nil {
 			t.Fatal(err)
+		}
+		if len(a.CheckBaseline) != len(checks) {
+			t.Fatalf("pass %d recorded %d results, want %d", i, len(a.CheckBaseline), len(checks))
 		}
 		for _, result := range a.CheckBaseline {
 			if result.Status != 0 || result.Output != "" {
@@ -91,19 +96,46 @@ func TestBaselinePerBaseEligibility(t *testing.T) {
 		}
 	}
 	evs := e.events(run.ID)
+	// Each check executed exactly once (the first pass); the second pass reused every receipt.
 	for i := range checks {
-		count := len(commandResults(evs, checks[i].Name))
-		want := 2
-		if i == 0 {
-			want = 1
-		}
-		if count != want {
-			t.Errorf("%q actual evaluations %d, want %d", commands[i], count, want)
+		if count := len(commandResults(evs, checks[i].Name)); count != 1 {
+			t.Errorf("%q actual evaluations %d, want 1", commands[i], count)
 		}
 	}
-	hits := eventsNamed(evs, "baseline_reuse")
-	if len(hits) != 1 || hits[0]["name"] != checks[0].Name {
-		t.Fatalf("reuse events: %v", hits)
+	hits := eventsNamed(evs, "baseline_reuse_receipt")
+	if len(hits) != len(checks) {
+		t.Fatalf("baseline_reuse_receipt events: %v, want one per check", hits)
+	}
+	for i, h := range hits {
+		if h["name"] != checks[i].Name {
+			t.Fatalf("reuse order: %v", hits)
+		}
+	}
+	// The first pass observed a miss for every check; both passes list every check in order.
+	shadow := eventsNamed(evs, "reuse_shadow")
+	if len(shadow) != len(checks) {
+		t.Fatalf("reuse_shadow events: %v", shadow)
+	}
+	for _, ev := range shadow {
+		if ev["would_reuse"] != false {
+			t.Fatalf("first pass hit a receipt: %v", ev)
+		}
+	}
+	bcs := eventsNamed(evs, "baseline_checks")
+	if len(bcs) != 2 {
+		t.Fatalf("%d baseline_checks events, want 2", len(bcs))
+	}
+	for _, bc := range bcs {
+		timings, _ := bc["timings"].([]any)
+		if len(timings) != len(checks) {
+			t.Fatalf("timings %v, want one entry per check", bc["timings"])
+		}
+		for i, row := range timings {
+			m, _ := row.(map[string]any)
+			if m["name"] != checks[i].Name {
+				t.Fatalf("timings order: %v", timings)
+			}
+		}
 	}
 }
 
@@ -126,7 +158,7 @@ func TestBaselinePerBaseIdentity(t *testing.T) {
 		c.Dir = dir
 		c.Env = append(os.Environ(), "GIT_AUTHOR_NAME=test", "GIT_AUTHOR_EMAIL=test@example.invalid", "GIT_COMMITTER_NAME=test", "GIT_COMMITTER_EMAIL=test@example.invalid")
 		if out, err := c.CombinedOutput(); err != nil {
-			t.Fatalf("git %v: %v: %s", args, err, out)
+			t.Fatalf("git %v: %v %s", args, err, out)
 		}
 	}
 	git(root, "init", "-q")
@@ -308,11 +340,32 @@ func TestBaselinePerBaseFailures(t *testing.T) {
 		}
 	}
 	events := e.events(secondID)
-	hits := eventsNamed(events, "baseline_reuse")
+	// The green check is reused from its receipt; the failing check has no green receipt and runs.
+	hits := eventsNamed(events, "baseline_reuse_receipt")
 	if len(hits) != 1 || hits[0]["name"] != "closed" {
 		t.Fatalf("unexpected reuse: %v", hits)
 	}
-	requireBaselineTimings(t, events, []string{"failure"})
+	for _, ev := range events {
+		if ev["event"] == "command" && ev["before_change"] == true && ev["name"] == "closed" {
+			t.Fatalf("reused check executed at the baseline: %v", ev)
+		}
+	}
+	bcs := eventsNamed(events, "baseline_checks")
+	if len(bcs) != 1 {
+		t.Fatalf("%d baseline_checks events", len(bcs))
+	}
+	timings, _ := bcs[0]["timings"].([]any)
+	if len(timings) != 2 {
+		t.Fatalf("timings %v, want both checks in order", bcs[0]["timings"])
+	}
+	closed, _ := timings[0].(map[string]any)
+	failure, _ := timings[1].(map[string]any)
+	if closed["name"] != "closed" || closed["wall_ms"] != float64(0) || closed["started_at"] != closed["ended_at"] {
+		t.Fatalf("reused check carries command time: %v", closed)
+	}
+	if failure["name"] != "failure" {
+		t.Fatalf("timings order: %v", timings)
+	}
 	if got := commandResults(events, "failure"); len(got) < 2 || got[0] != 7 || got[1] != 7 {
 		t.Fatalf("final failure did not run fresh: %v", got)
 	}
@@ -337,13 +390,15 @@ func TestBaselinePerBaseFailures(t *testing.T) {
 		}
 	}
 	evs := green.events(greenID)
-	if len(eventsNamed(evs, "baseline_reuse")) != 1 || len(eventsNamed(evs, "pass")) == 0 || len(green.prov.reviewRequests()) != 1 {
+	if len(eventsNamed(evs, "baseline_reuse_receipt")) != 1 || len(eventsNamed(evs, "pass")) == 0 || len(green.prov.reviewRequests()) != 1 {
 		t.Fatalf("green gate or review missing: %v", evs)
 	}
 	rows := checkRows(t, green.result(greenID))
 	expectSide(t, rows[0], "after", "passed", 0, "")
 }
 
+// Receipt custody: a receipt lives in the repository's own Git directory, never carries the
+// session's private environment, and is not trusted when the store is partial or corrupt.
 func TestBaselinePerBaseCustody(t *testing.T) {
 	t.Parallel()
 	if os.Getenv("BASELINE_CUSTODY_CHILD") == "1" {
@@ -356,7 +411,7 @@ func TestBaselinePerBaseCustody(t *testing.T) {
 			t.Fatal(err)
 		}
 		checks := []project.Check{{Name: "closed", Run: ":"}}
-		a := &Attempt{State: State{Root: root, Config: &project.Config{Checks: checks}, Run: run}, s: sys.NewWith(os.Environ(), root)}
+		a := &Attempt{State: State{Root: root, Start: "HEAD", Config: &project.Config{Checks: checks}, Run: run}, s: sys.NewWith(os.Environ(), root)}
 		if err := a.recordBaseline(context.Background()); err != nil {
 			t.Fatal(err)
 		}
@@ -382,6 +437,9 @@ func TestBaselinePerBaseCustody(t *testing.T) {
 		t.Fatal(err)
 	}
 	if err := os.WriteFile(filepath.Join(root, ".kogen", "keep"), []byte("x"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(root, ".gitignore"), []byte(".kogen/local/\n"), 0644); err != nil {
 		t.Fatal(err)
 	}
 	git(root, "add", ".")
@@ -410,33 +468,28 @@ func TestBaselinePerBaseCustody(t *testing.T) {
 		return string(out)
 	}
 	first := child(root)
-	if !strings.Contains(first, `"event":"command_result"`) || strings.Contains(first, `"event":"baseline_reuse"`) {
+	if !strings.Contains(first, `"event":"command_result"`) || strings.Contains(first, `"event":"baseline_reuse_receipt"`) {
 		t.Fatalf("first events %s", first)
 	}
 	second := child(root)
-	if !strings.Contains(second, `"event":"baseline_reuse"`) || strings.Contains(second, `"event":"command_result"`) {
+	if !strings.Contains(second, `"event":"baseline_reuse_receipt"`) || strings.Contains(second, `"event":"command_result"`) {
 		t.Fatalf("second events %s", second)
 	}
-	common := filepath.Join(root, ".git", "kogen-baselines")
-	files, err := os.ReadDir(common)
-	if err != nil || len(files) != 1 {
-		t.Fatalf("cache entries %v: %v", files, err)
-	}
-	cache := filepath.Join(common, files[0].Name())
-	raw, err := os.ReadFile(cache)
+	receiptPath := filepath.Join(root, ".git", reuseReceiptFile)
+	raw, err := os.ReadFile(receiptPath)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if strings.Contains(string(raw), "private-custody-secret-724") {
 		t.Fatal("persisted secret")
 	}
-	if out := child(independent); strings.Contains(out, `"event":"baseline_reuse"`) || !strings.Contains(out, `"event":"command_result"`) {
+	if !strings.Contains(string(raw), `"name":"closed"`) {
+		t.Fatalf("receipt store lacks the check: %s", raw)
+	}
+	if out := child(independent); strings.Contains(out, `"event":"baseline_reuse_receipt"`) || !strings.Contains(out, `"event":"command_result"`) {
 		t.Fatalf("independent repository reused: %s", out)
 	}
-	// Race readers against publication. A hit is allowed only after a complete record is visible.
-	if err := os.WriteFile(cache, []byte(`{"version":2}`), 0600); err != nil {
-		t.Fatal(err)
-	}
+	// A complete store is reused by every concurrent reader; none executes the check.
 	const readers = 6
 	results := make([]string, readers)
 	var wg sync.WaitGroup
@@ -446,19 +499,18 @@ func TestBaselinePerBaseCustody(t *testing.T) {
 	}
 	wg.Wait()
 	for _, out := range results {
-		hit, fresh := strings.Contains(out, `"event":"baseline_reuse"`), strings.Contains(out, `"event":"command_result"`)
-		if hit == fresh {
-			t.Fatalf("incomplete concurrent result: %s", out)
+		if !strings.Contains(out, `"event":"baseline_reuse_receipt"`) || strings.Contains(out, `"event":"command_result"`) {
+			t.Fatalf("complete receipt not reused concurrently: %s", out)
 		}
 	}
-
-	for _, broken := range []string{`{`, `{"version":2}`, `{"version":999}`} {
-		if err := os.WriteFile(cache, []byte(broken), 0600); err != nil {
+	// A partial or corrupt store is never trusted: every reader runs the check instead.
+	for _, broken := range []string{`{"key":"abc`, `{`, `{"key":"k","name":"closed","status":0,"wall_ms":0,"source":"baseline"}`, `not json`} {
+		if err := os.WriteFile(receiptPath, []byte(broken), 0600); err != nil {
 			t.Fatal(err)
 		}
 		out := child(root)
-		if strings.Contains(out, `"event":"baseline_reuse"`) || !strings.Contains(out, `"event":"command_result"`) {
-			t.Fatalf("broken entry reused: %s", out)
+		if strings.Contains(out, `"event":"baseline_reuse_receipt"`) || !strings.Contains(out, `"event":"command_result"`) {
+			t.Fatalf("broken receipt reused: %s", out)
 		}
 	}
 }

@@ -11,7 +11,7 @@ import (
 	"github.com/KogenAI/kogen-verification/verify"
 )
 
-// The check baseline (AUT-5): every configured check, run in configured order on the
+// The check baseline (AUT-5): every configured check, evaluated in configured order on the
 // unchanged tree before the builder edits anything. A nonzero exit is recorded evidence, not a
 // refusal and never a waiver: the whole-Intent gate still requires every check to pass before
 // landing. Execution errors, interrupts and missing tools keep their own stops.
@@ -77,7 +77,7 @@ func (b *Attempt) reportBaselineStop() {
 	}
 }
 
-// recordBaseline runs every configured check once on the unchanged tree and keeps each
+// recordBaseline evaluates every configured check on the unchanged tree and keeps each
 // name, command, exit status and output, in order. A check that exits nonzero does not stop
 // the collection. Only an execution error (or an interrupt) does.
 func (b *Attempt) recordBaseline(ctx context.Context) error {
@@ -85,7 +85,7 @@ func (b *Attempt) recordBaseline(ctx context.Context) error {
 	began := time.Now()
 	timings := []any{}
 	// The tree and environment of the baseline's checks, before the first and after the last, and
-	// the checks that executed (not reused through the per-base evidence) and exited 0. They
+	// the checks that executed (not reused from a receipt) and exited 0. They
 	// enter the ledger only when nothing moved while the checks ran.
 	var before checkPoint
 	pointKnown := false
@@ -99,27 +99,21 @@ func (b *Attempt) recordBaseline(ctx context.Context) error {
 	if len(b.Config.Checks) > 0 {
 		shadow = b.reuseShadowBegin(before.tree)
 	}
-	for i, c := range b.Config.Checks {
+	for _, c := range b.Config.Checks {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		var digest, dir string
-		if c.Run == ":" {
-			var err error
-			digest, dir, err = baselineIdentity(b.Root, b.Config.Checks)
-			if err == nil {
-				if e, ok := readBaselineEvidence(dir, digest, i, c.Name); ok {
-					if again, _, err := baselineIdentity(b.Root, b.Config.Checks); err == nil && again == digest {
-						b.Run.Event(map[string]any{"event": "baseline_reuse", "name": c.Name, "identity": digest, "evidence": e.Reference})
-						b.CheckBaseline = append(b.CheckBaseline, verify.CommandResult{Name: c.Name, Command: c.Run})
-						continue
-					}
-				}
-			}
+		probe := shadow.probe(c.Run)
+		if b.s.Getenv("KOGEN_BASELINE_REUSE") != "off" && probe.hit != nil && !b.reuseShadowOff() {
+			b.Run.Event(map[string]any{"event": "baseline_reuse_receipt", "name": c.Name,
+				"reuse_sha256": probe.key, "receipt": probe.hit.Log, "saved_wall_ms": probe.hit.WallMS})
+			b.CheckBaseline = append(b.CheckBaseline, verify.CommandResult{Name: c.Name, Command: c.Run})
+			when := isoTime(time.Now())
+			timings = append(timings, map[string]any{"name": c.Name, "started_at": when, "ended_at": when, "wall_ms": 0})
+			continue
 		}
 		b.s.Progress(b.phaseProgress("kogen: checking " + c.Name + " before the Build changes anything"))
 		b.baselineRunning = &baselineRunning{name: c.Name, command: c.Run, started: time.Now()}
-		probe := shadow.probe(c.Run)
 		b.Run.Event(map[string]any{"event": "command", "name": c.Name, "command": c.Run, "before_change": true})
 		started := time.Now()
 		b.baselineRunning.started = started
@@ -142,12 +136,6 @@ func (b *Attempt) recordBaseline(ctx context.Context) error {
 		result := verify.CommandResult{Name: c.Name, Command: c.Run, Status: r.Status, Output: verify.Cap(r.Output)}
 		b.CheckBaseline = append(b.CheckBaseline, result)
 		executed = append(executed, result)
-		if c.Run == ":" && digest != "" && ctx.Err() == nil && b.Run != nil && b.Run.LogErr() == nil {
-			if after, _, err := baselineIdentity(b.Root, b.Config.Checks); err == nil && after == digest {
-				status, output := 0, ""
-				publishBaselineEvidence(dir, baselineEvidence{Version: 2, Complete: true, Command: c.Run, Status: &status, Output: &output, Position: &i, Identity: digest, Index: i, Name: c.Name, Reference: b.Run.LogPath})
-			}
-		}
 	}
 	if pointKnown {
 		if after, err := b.checkPoint(); err == nil && after.equal(before) {

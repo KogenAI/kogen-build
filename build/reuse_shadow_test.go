@@ -1,6 +1,7 @@
 package build
 
 import (
+	"bytes"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -97,28 +98,60 @@ func TestReuseShadowReceiptsAndEvent(t *testing.T) {
 			t.Fatalf("receipt file lacks %s: %s", field, raw)
 		}
 	}
-	// The pass receipt of a check answers the baseline of the next Build on the landed tree.
-	e.prov.then(e.prov.calls("finish", map[string]any{"summary": "done"}))
+	// The pass receipt of a check answers the baseline of the next Build on the landed tree:
+	// the check is reused from the receipt, not executed, and the skip writes no new receipt.
+	// The Build stops at the provider request after the baseline, so no verification pass runs.
+	e.prov.then(refused())
 	e.approve()
-	e.build()
+	second := e.build()
+	if second.exit == 0 {
+		t.Fatal("the second Build unexpectedly landed")
+	}
 	for _, next := range e.runIDs() {
 		if next == id {
 			continue
 		}
+		events := e.events(next)
 		for _, c := range []string{"a", "b"} {
-			ev := reuseShadowEventFor(t, e, next, c)
-			eq(t, "would_reuse "+c, ev["would_reuse"], any(true))
-			eq(t, "receipt "+c, ev["receipt"], any(e.runPath(id, "log.jsonl")))
+			var hit map[string]any
+			for _, ev := range eventsNamed(events, "baseline_reuse_receipt") {
+				if ev["name"] == c {
+					hit = ev
+				}
+			}
+			if hit == nil {
+				t.Fatalf("no baseline_reuse_receipt for %s in run %s", c, next)
+			}
+			eq(t, "receipt "+c, hit["receipt"], any(e.runPath(id, "log.jsonl")))
+			if !hex64.MatchString(hit["reuse_sha256"].(string)) {
+				t.Fatalf("reuse_sha256 %v", hit["reuse_sha256"])
+			}
+			if _, ok := hit["saved_wall_ms"].(float64); !ok {
+				t.Fatalf("saved_wall_ms %v", hit["saved_wall_ms"])
+			}
+			for _, ev := range events {
+				if ev["name"] != c {
+					continue
+				}
+				if ev["event"] == "reuse_shadow" || ev["event"] == "command" || ev["event"] == "command_result" {
+					t.Fatalf("reused check %s logged an execution event: %v", c, ev)
+				}
+			}
 		}
+	}
+	after, _ := os.ReadFile(filepath.Join(e.root, ".git", reuseReceiptFile))
+	if !bytes.Equal(raw, after) {
+		t.Fatal("the reused baseline wrote a new receipt")
 	}
 	eq(t, "runs", len(e.runIDs()), 2)
 }
 
 // A would-reuse hit whose check fails is printed once to stderr and logged as disagreeing, and
-// the Build still ends on the real failing verdict.
+// the Build still ends on the real failing verdict. The off switch keeps the shadow observing
+// while the baseline executes, so the genuine disagreement stays observable.
 func TestReuseShadowDisagreementIsPrinted(t *testing.T) {
 	e, _ := reuseEnv(t, project.Check{Name: "a", Run: `test "$KOGEN_ATTEMPT_ID" != second`})
-	e.extraEnv = append(e.extraEnv, "KOGEN_ATTEMPT_ID=first")
+	e.extraEnv = append(e.extraEnv, "KOGEN_BASELINE_REUSE=off", "KOGEN_ATTEMPT_ID=first")
 	e.prov.then(e.prov.calls("finish", map[string]any{"summary": "done"}), refused())
 	e.build()
 	e.extraEnv[len(e.extraEnv)-1] = "KOGEN_ATTEMPT_ID=second"
@@ -139,6 +172,9 @@ func TestReuseShadowDisagreementIsPrinted(t *testing.T) {
 		t.Fatalf("stderr names the disagreement %d times, want once:\n%s", n, a.errs.String())
 	}
 	eq(t, "baseline failing", reuseShadowEventsOf(e, second, "baseline_checks")[0]["failing"], any([]any{"a"}))
+	if hits := reuseShadowEventsOf(e, second, "baseline_reuse_receipt"); len(hits) != 0 {
+		t.Fatalf("off switch reused a check: %v", hits)
+	}
 }
 
 // The shadow reports itself unavailable once per run log, however often it would fail.
