@@ -1,0 +1,10 @@
+{
+  "None": false,
+  "Path": ".kogen/models/continue-reviewed-build-after-main-moves/model.qnt",
+  "Invariants": [
+    "FreshLanding"
+  ],
+  "Seed": "17",
+  "Samples": "25",
+  "Steps": "8"
+}

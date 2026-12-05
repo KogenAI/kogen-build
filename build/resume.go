@@ -199,13 +199,32 @@ func resumePreflight(ctx context.Context, s *sys.Session, in ResumeInput, repo *
 		return nil
 	}
 	if head != b.Start {
-		e := refuse(id, "HEAD moved or uncertain commit; inspect git log", "")
-		// A Build stopped inside its commit step may have created HEAD before kogen ended
-		// (CLI-8): name that commit instead of leaving the user to find it.
-		if parent, err := repo.Resolve(head + "^"); err == nil && parent == b.Start && b.Continuation.Stage == StageCommit && len(head) >= 8 {
-			e.Lines = append(e.Lines, "HEAD is "+head+", created after this Build's last checkpoint; inspect it with git show "+head[:8])
+		// A definite commit_failed checkpoint whose reviewed delta replays cleanly onto the
+		// observed destination continues on that new base (the moved-base route) instead of
+		// refusing. Every other moved or uncertain HEAD stays refused.
+		if b.Continuation.Stage == StageCommitFailed && !evidence.correction && evidence.movedBaseRoute {
+			if destTree, err := repo.Resolve(head + "^{tree}"); err == nil && destTree != doc.Candidate && destTree != b.Continuation.Tree {
+				if rebased, ok := cleanReplayTree(repo, evidence.gitEnv, b.Start, head, doc.Candidate); ok {
+					if branch, err := repo.OK("rev-parse", "--symbolic-full-name", "HEAD"); err == nil && strings.HasPrefix(strings.TrimSpace(branch), "refs/heads/") {
+						evidence.movedBase, evidence.dest, evidence.rebased, evidence.branch = true, head, rebased, strings.TrimSpace(branch)
+					}
+				}
+			}
 		}
-		return e
+		if evidence.movedBase {
+			if err := b.checkMovedReplay(doc.Candidate, evidence.rebased); err != nil {
+				return refuse(id, err.Error(), "")
+			}
+		}
+		if !evidence.movedBase {
+			e := refuse(id, "HEAD moved or uncertain commit; inspect git log", "")
+			// A Build stopped inside its commit step may have created HEAD before kogen ended
+			// (CLI-8): name that commit instead of leaving the user to find it.
+			if parent, err := repo.Resolve(head + "^"); err == nil && parent == b.Start && b.Continuation.Stage == StageCommit && len(head) >= 8 {
+				e.Lines = append(e.Lines, "HEAD is "+head+", created after this Build's last checkpoint; inspect it with git show "+head[:8])
+			}
+			return e
+		}
 	}
 	if slices.Contains([]string{StageTool, StageCommit, StageStartup}, b.Continuation.Stage) {
 		return refuse(id, "uncertain "+b.Continuation.Stage+" boundary; inspect effects before starting a freshly approved Build", "")
@@ -336,6 +355,13 @@ func resumePreflight(ctx context.Context, s *sys.Session, in ResumeInput, repo *
 		return refuse(id, detail, "")
 	}
 
+	if evidence.movedBase {
+		reviewed, err := snapshotTreeEnv(repo, b.Start, b.Excluded, evidence.gitEnv)
+		if err != nil || reviewed != b.Continuation.Tree {
+			return refuse(id, "saved candidate is not the reviewed tree", "")
+		}
+	}
+
 	b.intent, err = stateIntent(&b.State)
 	if err != nil {
 		return err
@@ -391,10 +417,20 @@ type resumeEvidence struct {
 	correction bool
 	candidate  string
 	changed    []string
+	// movedBaseRoute marks the plain resume entry point, the only caller that may take the
+	// moved-destination continuation; the fleet adapter and correction keep their own behavior.
+	movedBaseRoute bool
+	// movedBase marks the moved-destination continuation of a definite commit_failed
+	// checkpoint: the reviewed delta replays cleanly onto the observed destination commit.
+	movedBase bool
+	dest      string
+	rebased   string
+	branch    string
 }
 
 func resumeLocked(ctx context.Context, s *sys.Session, in ResumeInput, repo *git.Repo, out **Attempt) error {
 	var evidence resumeEvidence
+	evidence.movedBaseRoute = true
 	view, cleanup, err := privateResumeRepo(repo)
 	if err != nil {
 		return err
@@ -413,6 +449,9 @@ func continueResume(ctx context.Context, s *sys.Session, in ResumeInput, repo *g
 	}
 	if err := startResumedRun(s, in, repo, evidence, out); err != nil {
 		return err
+	}
+	if evidence.movedBase {
+		return evidence.b.resumeMovedBase(ctx, evidence)
 	}
 	return evidence.b.resumeStage(ctx)
 }

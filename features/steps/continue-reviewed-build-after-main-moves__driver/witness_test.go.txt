@@ -1,0 +1,116 @@
+package build
+
+import (
+	"bytes"
+	"encoding/json"
+	"errors"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"testing"
+
+	"github.com/KogenAI/kogen-coordinator/project"
+)
+
+// TestReviewedMainMoveWitness drives the real standalone executable in a disposable project.
+// Reference mode observes the same tree via an ordinary fresh Build, only for observer controls.
+func TestReviewedMainMoveWitness(t *testing.T) {
+	const check = `printf '%s ' "$(cat app.txt)"; if test -f upstream.txt; then cat upstream.txt; else echo original; fi`
+	e := newEnv(t, func(c *project.Config) {
+		c.Checks = []project.Check{{Name: "tree-witness", Run: check}}
+		c.Acceptance.Run = shellQuote(sharedAccept) + " && " + check
+	})
+	e.credentials()
+	bin := filepath.Join(t.TempDir(), "kogen-build")
+	if b, err := exec.Command("go", "build", "-o", bin, "../cmd/kogen-build").CombinedOutput(); err != nil {
+		t.Fatalf("build standalone CLI: %v\n%s", err, b)
+	}
+	invoke := func(args ...string) (int, string, string) {
+		cmd := exec.Command(bin, append(args, "--project", e.root)...)
+		cmd.Env = isolatedEnv("HOME="+e.home, "KOGEN_PROVIDER_URL="+e.prov.srv.URL, "KOGEN_AUTH_URL="+e.prov.srv.URL)
+		var stderr bytes.Buffer
+		cmd.Stderr = &stderr
+		out, err := cmd.Output()
+		var exit *exec.ExitError
+		if errors.As(err, &exit) {
+			return exit.ExitCode(), string(out), stderr.String()
+		}
+		if err != nil {
+			t.Fatalf("invoke standalone CLI %v: %v", args, err)
+		}
+		return 0, string(out), stderr.String()
+	}
+
+	old := e.head()
+	e.hook("pre-commit", "echo intentional-landing-hold >&2\nexit 1\n")
+	e.prov.then(landScript(e.prov)...)
+	e.prov.then(submit(e.prov, "approve"))
+	exit, heldStdout, heldStderr := invoke("build", "--slug", testSlug)
+	if exit != 3 || e.head() != old {
+		t.Fatalf("expected a definite landing hold on %s, exit %d: %s\n%s", old, exit, heldStdout, heldStderr)
+	}
+	id := e.onlyRun()
+	doc, state := e.checkpoint(id)
+	cont, _ := state["continuation"].(map[string]any)
+	pass, _ := state["last_pass"].(map[string]any)
+	review, _ := state["last_review"].(map[string]any)
+	reviewed, _ := cont["tree"].(string)
+	if cont["stage"] != "commit_failed" || reviewed == "" || reviewed != doc["candidate"] || pass["green"] != true || pass["tree"] != reviewed || review["verdict"] != "approve" || review["tree"] != reviewed {
+		t.Fatalf("held Build %s lacks reviewed and verified candidate evidence; CLI: %s\n%s", id, heldStdout, heldStderr)
+	}
+	if err := os.Remove(filepath.Join(e.hooks, "pre-commit")); err != nil {
+		t.Fatal(err)
+	}
+
+	// Create a real upstream commit without rewriting the held candidate or its index.
+	// Independently form the expected rebased tree by applying the same known upstream
+	// file addition to the reviewed tree, in a separate index.
+	e.write("upstream.txt", "upstream\n")
+	origEnv := e.git
+	e.git = append(append([]string{}, origEnv...), "GIT_INDEX_FILE="+filepath.Join(t.TempDir(), "index"))
+	withUpstream := func(base string) string {
+		e.run("git", "read-tree", base)
+		e.run("git", "add", "--", "upstream.txt")
+		return e.gitOut("write-tree")
+	}
+	dest := e.gitOut("commit-tree", withUpstream(old), "-p", old, "-m", "Advance main independently")
+	rebased := withUpstream(reviewed)
+	e.git = origEnv
+	if err := os.Remove(filepath.Join(e.root, "upstream.txt")); err != nil {
+		t.Fatal(err)
+	}
+	e.run("git", "update-ref", "refs/heads/main", dest, old)
+	if e.head() != dest || e.gitOut("rev-parse", "HEAD^") != old || rebased == reviewed {
+		t.Fatal("fixture must advance main and yield a different tree when rebased")
+	}
+
+	e.prov.then(submit(e.prov, "approve"))
+	var stdout, stderr string
+	if os.Getenv("KOGEN_MAIN_MOVE_WITNESS_REFERENCE") == "1" {
+		e.run("git", "reset", "--hard", dest)
+		e.approve()
+		e.prov.replace(landScript(e.prov)...)
+		e.prov.then(submit(e.prov, "approve"))
+		exit, stdout, stderr = invoke("build", "--slug", testSlug)
+	} else {
+		exit, stdout, stderr = invoke("resume", "--id", id)
+	}
+	var runs []map[string]any
+	for _, next := range e.runIDs() {
+		if next != id {
+			runs = append(runs, map[string]any{"events": e.events(next), "result": e.result(next)})
+		}
+	}
+	witness := map[string]any{
+		"destination": dest, "rebased": rebased, "held_id": id, "held_stdout": heldStdout,
+		"check": check, "runs": runs, "exit": exit, "stdout": stdout, "stderr": stderr,
+		"head_parent": e.gitOut("rev-parse", "HEAD^"), "head_tree": e.gitOut("rev-parse", "HEAD^{tree}"),
+	}
+	raw, err := json.Marshal(witness)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(os.Getenv("KOGEN_MAIN_MOVE_WITNESS_FILE"), raw, 0600); err != nil {
+		t.Fatal(err)
+	}
+}

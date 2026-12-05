@@ -99,8 +99,12 @@ func TestResumeOfAFailedCommitIsRefusedAfterAnEditOrAMovedHeadOrAChangedApproval
 		change     func(e *env)
 	}{
 		{"edit", "candidate contents/modes or unrelated paths changed: app.txt", func(e *env) { e.write("app.txt", "edited\n") }},
+		// A moved HEAD whose upstream change conflicts with the reviewed delta has no clean
+		// replay, so it stays refused; an eligible clean move continues (see the moved-base tests).
 		{"head", "HEAD moved or uncertain commit; inspect git log", func(e *env) {
-			e.run("git", "commit", "-q", "--allow-empty", "-m", "someone else")
+			e.write("app.txt", "upstream conflicting\n")
+			e.run("git", "add", "app.txt")
+			e.run("git", "commit", "-q", "-m", "someone else")
 		}},
 		{"approval", "approval changed", func(e *env) {
 			p := project.ApprovalPath(e.root, testSlug)
