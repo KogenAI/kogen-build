@@ -68,9 +68,26 @@ func (b *Attempt) commandEnv() map[string]string {
 	return env
 }
 
+// perAttemptVariable reports whether the loop or the launching session sets name differently
+// between attempts and sessions (the set Verification's reuse key leaves out too), so it says
+// nothing about what a check does. Matching is case-sensitive.
+func perAttemptVariable(name string) bool {
+	for _, prefix := range []string{"KL_", "CODEX_", "GROK_", "SSH_"} {
+		if strings.HasPrefix(name, prefix) {
+			return true
+		}
+	}
+	switch name {
+	case "KOGEN_ATTEMPT_ID", "KOGEN_GENERATION", "KOGEN_WORKER_STUDIO_TOKEN", "KOGEN_STEP_RUN", "KOGEN_ACCEPTANCE_RUN",
+		"KOGEN_CHECK_REPORT", "KOGEN_ACCEPTANCE_REPORT", "PWD", "OLDPWD", "SHLVL", "_", "TERM_SESSION_ID":
+		return true
+	}
+	return false
+}
+
 // toolchainIdentity is parts (a) and (b) of the environment: the variables of the command's
-// environment, sorted by name, and the toolchain on its PATH: for each directory in order, each
-// entry sorted by name with its mode, size and modification time after following symbolic
+// environment without the per-attempt ones, sorted by name, and the toolchain on its PATH: for
+// each directory in order, each entry sorted by name with its mode, size and modification time after following symbolic
 // links. An unreadable directory or entry is recorded as unreadable.
 func toolchainIdentity(env map[string]string) string {
 	h := sha256.New()
@@ -80,6 +97,9 @@ func toolchainIdentity(env map[string]string) string {
 	}
 	slices.Sort(names)
 	for _, k := range names {
+		if perAttemptVariable(k) {
+			continue
+		}
 		fmt.Fprintf(h, "env %q=%q\n", k, env[k])
 	}
 	for _, dir := range filepath.SplitList(env["PATH"]) {

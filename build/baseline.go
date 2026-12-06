@@ -6,6 +6,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/KogenAI/kogen-coordinator/project"
 	"github.com/KogenAI/kogen-executor/core"
 	"github.com/KogenAI/kogen-loop/sys"
 	"github.com/KogenAI/kogen-verification/verify"
@@ -99,8 +100,10 @@ func (b *Attempt) recordBaseline(ctx context.Context) error {
 	if len(b.Config.Checks) > 0 {
 		shadow = b.reuseShadowBegin(before.tree)
 	}
+	var findBase func(project.Check, string) (checkResult, bool)
 	if pointKnown && shadow != nil {
 		b.hostKeys.tree, b.hostKeys.key = before.tree, shadow.snapshot.Key
+		findBase = b.hostBaseFinder(before.tree)
 	}
 	for i, c := range b.Config.Checks {
 		if err := ctx.Err(); err != nil {
@@ -116,10 +119,14 @@ func (b *Attempt) recordBaseline(ctx context.Context) error {
 			continue
 		}
 		if pointKnown && shadow != nil {
-			if r, ok := b.hostLedgerFind(c, before.tree, before.envs[i], b.hostKeys.key(c.Run)); ok {
+			r, ok := b.hostLedgerFind(c, before.tree, before.envs[i], b.hostKeys.key(c.Run))
+			if !ok {
+				r, ok = findBase(c, before.envs[i])
+			}
+			if ok {
 				message := "baseline reused: " + c.Name + " " + r.Key
 				b.Run.Event(map[string]any{"event": "check_reuse", "name": c.Name, "command": c.Run, "key": r.Key,
-					"tree": before.tree, "pass": b.Pass, "message": message})
+					"tree": r.Tree, "pass": b.Pass, "message": message})
 				b.s.Progress("kogen: " + message)
 				b.CheckBaseline = append(b.CheckBaseline, verify.CommandResult{Name: c.Name, Command: c.Run, Output: r.Output})
 				continue
