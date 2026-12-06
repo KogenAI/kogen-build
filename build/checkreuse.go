@@ -180,27 +180,29 @@ func (b *Attempt) ledgerFind(c project.Check, tree, environment string) (checkRe
 
 // ledgerRecord keeps a passed execution of a configured check, replacing that check's previous
 // record.
-func (b *Attempt) ledgerRecord(c project.Check, p checkPoint, i int, output string) {
+func (b *Attempt) ledgerRecord(c project.Check, p checkPoint, i int, output string) checkResult {
 	r := checkResult{Name: c.Name, Command: c.Run, Tree: p.tree, Environment: p.envs[i],
 		Key: checkKey(c.Name, c.Run, p.tree, p.envs[i]), Output: verify.Cap(output)}
 	for j := range b.CheckResults {
 		if b.CheckResults[j].Name == c.Name {
 			b.CheckResults[j] = r
-			return
+			return r
 		}
 	}
 	b.CheckResults = append(b.CheckResults, r)
+	return r
 }
 
 // recordPassed records every configured check of results that exited 0.
 func (b *Attempt) recordPassed(p checkPoint, results []verify.CommandResult) {
+	snapshot := b.hostKeyer(p.tree)
 	for _, r := range results {
 		if r.Status != 0 {
 			continue
 		}
 		for i, c := range b.Config.Checks {
 			if c.Name == r.Name && c.Run == r.Command {
-				b.ledgerRecord(c, p, i, r.Output)
+				b.hostLedgerWrite(b.ledgerRecord(c, p, i, r.Output), snapshot(c.Run))
 			}
 		}
 	}
@@ -221,9 +223,14 @@ type reuseDecision struct {
 // failed first, then the others, each in configured order.
 func (b *Attempt) decideReuse(p checkPoint, required []int) reuseDecision {
 	d := reuseDecision{point: p, required: required, reused: map[int]checkResult{}}
+	snapshot := b.hostKeyer(p.tree)
 	for _, i := range required {
 		c := b.Config.Checks[i]
-		if r, ok := b.ledgerFind(c, p.tree, p.envs[i]); ok {
+		r, ok := b.ledgerFind(c, p.tree, p.envs[i])
+		if !ok {
+			r, ok = b.hostLedgerFind(c, p.tree, p.envs[i], snapshot(c.Run))
+		}
+		if ok {
 			d.reused[i] = r
 			key := checkKey(c.Name, c.Run, p.tree, p.envs[i])
 			message := "baseline reused: " + c.Name + " " + key

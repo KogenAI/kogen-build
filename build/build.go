@@ -76,7 +76,11 @@ type Attempt struct {
 	// baselineRunning is the baseline check in progress, and baselineStop the record of the one
 	// a stop interrupted (baseline.go). Neither is persisted.
 	baselineRunning *baselineRunning
-	baselineStop    map[string]any
+	hostKeys        struct { // the Verification reuse keys of the last tree the host ledger asked about
+		tree string
+		key  func(string) string
+	}
+	baselineStop map[string]any
 	// approved holds the approved bytes of every baseline file for the one restore of an
 	// attempt (BaselineRestored); it is not persisted. Whether the restore was used is
 	// State.RestoreUsed, which is.

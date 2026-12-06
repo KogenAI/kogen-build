@@ -99,7 +99,10 @@ func (b *Attempt) recordBaseline(ctx context.Context) error {
 	if len(b.Config.Checks) > 0 {
 		shadow = b.reuseShadowBegin(before.tree)
 	}
-	for _, c := range b.Config.Checks {
+	if pointKnown && shadow != nil {
+		b.hostKeys.tree, b.hostKeys.key = before.tree, shadow.snapshot.Key
+	}
+	for i, c := range b.Config.Checks {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
@@ -111,6 +114,16 @@ func (b *Attempt) recordBaseline(ctx context.Context) error {
 			when := isoTime(time.Now())
 			timings = append(timings, map[string]any{"name": c.Name, "started_at": when, "ended_at": when, "wall_ms": 0})
 			continue
+		}
+		if pointKnown && shadow != nil {
+			if r, ok := b.hostLedgerFind(c, before.tree, before.envs[i], b.hostKeys.key(c.Run)); ok {
+				message := "baseline reused: " + c.Name + " " + r.Key
+				b.Run.Event(map[string]any{"event": "check_reuse", "name": c.Name, "command": c.Run, "key": r.Key,
+					"tree": before.tree, "pass": b.Pass, "message": message})
+				b.s.Progress("kogen: " + message)
+				b.CheckBaseline = append(b.CheckBaseline, verify.CommandResult{Name: c.Name, Command: c.Run, Output: r.Output})
+				continue
+			}
 		}
 		b.s.Progress(b.phaseProgress("kogen: checking " + c.Name + " before the Build changes anything"))
 		b.baselineRunning = &baselineRunning{name: c.Name, command: c.Run, started: time.Now()}
