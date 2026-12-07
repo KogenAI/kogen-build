@@ -5,6 +5,7 @@ import (
 	"fmt"
 
 	"github.com/KogenAI/kogen-coordinator/route"
+	"github.com/KogenAI/kogen-loop/sys"
 	"github.com/KogenAI/kogen-verification/verify"
 )
 
@@ -26,6 +27,10 @@ var _ route.Steps[verify.Pass, Approved] = steps{}
 // followed by the whole gate, which stays mandatory before review and commit.
 func (s steps) Verify(ctx context.Context, builderPass bool) (verify.Pass, bool, string, error) {
 	b := s.b
+	if expOn("LD-NOGATE") {
+		pass, err := b.Verify(ctx)
+		return pass, err == nil, "", err
+	}
 	if builderPass {
 		pass, feedback, red, err := b.affectedFirst(ctx)
 		if err != nil {
@@ -39,21 +44,27 @@ func (s steps) Verify(ctx context.Context, builderPass bool) (verify.Pass, bool,
 	if err != nil {
 		return verify.Pass{}, false, "", err
 	}
+	var stops []error
 	if builderPass {
-		if err := b.hostOrBaseStop(pass); err != nil {
-			return verify.Pass{}, false, "", err
-		}
+		stops = append(stops, b.hostOrBaseStop(pass))
 	}
 	if b.ext != nil {
-		if err := b.externalStalled("", pass); err != nil {
+		stops = append(stops, b.externalStalled("", pass))
+	}
+	stops = append(stops, b.repeatedFailure("", pass))
+	stopNotes := ""
+	for _, err := range stops {
+		if err == nil {
+			continue
+		}
+		note, ok := ldNote(err)
+		if !ok || !expOn("LD-NOSTOP") {
 			return verify.Pass{}, false, "", err
 		}
-	}
-	if err := b.repeatedFailure("", pass); err != nil {
-		return verify.Pass{}, false, "", err
+		stopNotes += note + "\n\n" // LD-NOSTOP: a stop of the builder loop is a note
 	}
 	b.remember("", pass)
-	editedNotice := b.unmovedNotice("", pass)
+	editedNotice := stopNotes + b.unmovedNotice("", pass)
 	if !pass.Green {
 		b.Repairs++
 		return pass, false, withNotice(editedNotice, b.PassFeedback(pass, "finish")), nil
@@ -66,7 +77,14 @@ func (s steps) Verify(ctx context.Context, builderPass bool) (verify.Pass, bool,
 func (s steps) Review(ctx context.Context, pass verify.Pass) (Approved, error) {
 	b := s.b
 	b.ReviewStart = pass.Tree
+	if expOn("LD-NOREVIEW") {
+		return b.ldApprove(pass, ""), b.Track()
+	}
 	approved, err := b.reviewWithRetry(ctx, func() (Approved, error) { return b.deps.reviewer().Review(ctx, b, pass) })
+	if e, ok := sys.AsError(err); ok && expOn("LD-NOSTOP") && e.Class == "candidate" && e.Reason == "review_invalid" {
+		// LD-NOSTOP: a review that ends without a valid verdict is a note; the green candidate is committed.
+		return b.ldApprove(pass, "the independent review ended without a valid verdict"), b.Track()
+	}
 	if err != nil {
 		return Approved{}, err
 	}

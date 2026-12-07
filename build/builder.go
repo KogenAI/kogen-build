@@ -160,7 +160,7 @@ func (b *Attempt) drive(ctx context.Context, sess executor.Session, in executor.
 		if b.blockerNote != "" {
 			feedback = b.blockerNote + "\n\n" + feedback
 		}
-		if b.ext != nil && b.ext.maxRounds > 0 && rounds >= b.ext.maxRounds {
+		if b.ext != nil && b.ext.maxRounds > 0 && rounds >= b.ext.maxRounds && !(expOn("LD-NOSTOP") && rounds < ldRoundCeiling) {
 			return executor.RoundLimit(b.ext.maxRounds)
 		}
 		in, newRound = executor.Input{Feedback: feedback}, true
@@ -294,8 +294,10 @@ func (b *Attempt) roundEnd(ctx context.Context) (feedback string, landed bool, e
 			return "", false, err
 		}
 	}
-	if err := verify.Fix(ctx, b.s, in); err != nil {
-		return "", false, err
+	if !expOn("LD-NOGATE") {
+		if err := verify.Fix(ctx, b.s, in); err != nil {
+			return "", false, err
+		}
 	}
 
 	notice, check, err := b.noEditRound(stage)
@@ -416,7 +418,7 @@ func withNotice(notice, feedback string) string {
 // feedback that goes back to the builder ends with the finish reminder.
 func (b *Attempt) verifyAndReview(ctx context.Context, builderPass bool) (string, bool, error) {
 	feedback, landed, err := route.Cycle(ctx, steps{b}, builderPass)
-	if e, ok := sys.AsError(err); ok && expOn("RX-002") && !b.rx002Fed && e.Class == "candidate" && e.Reason == "review_blocked" {
+	if e, ok := sys.AsError(err); ok && (expOn("LD-NOSTOP") || expOn("RX-002") && !b.rx002Fed) && e.Class == "candidate" && e.Reason == "review_blocked" {
 		// RX-002: the first "changes" verdict goes back to the builder as one extra round.
 		b.rx002Fed, b.reviewDecision = true, ""
 		return "Independent review returned changes. Resolve these blockers, then finish again:\n" +

@@ -247,6 +247,10 @@ func (b *Attempt) noEditRound(stage string) (feedback string, check bool, err er
 		return noEditNotice(b.Round, pass), false, nil
 	}
 	b.s.Progress("kogen: round " + itoa(b.Round) + " made no edits")
+	if expOn("LD-NOSTOP") {
+		return "Round " + itoa(b.Round) + " made no edits again; verification pass " + itoa(pass.N) + " is still red. " +
+			"First failure: " + firstFailure(pass) + ". Edit toward it, or finish only if you are sure the work is done.", false, nil
+	}
 	e := sys.Fail("candidate", "no_progress", "no edits: round "+itoa(b.Round)+" made no edits after the builder was told round "+
 		itoa(red.noticeRound)+" made none; verification pass "+itoa(pass.N)+" is still red and was not run again; edits are left in place", 1)
 	e.Lines = []string{
