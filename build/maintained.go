@@ -1,12 +1,14 @@
 package build
 
 import (
+	"bytes"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
+	"regexp"
 	"syscall"
 
 	"github.com/KogenAI/kogen-coordinator/project"
@@ -18,6 +20,9 @@ func (b *Attempt) promoteModel() error {
 	m := b.intent.Model
 	if m == nil || m.None {
 		return nil
+	}
+	if handled, err := b.promoteOwner(); handled || err != nil {
+		return err
 	}
 	dir := filepath.Join(b.Root, ".kogen/models", b.Slug)
 	refuse := func(err error) error {
@@ -153,4 +158,92 @@ func maintainedModels(root string) ([]project.ModelSpec, error) {
 		models = append(models, spec)
 	}
 	return models, nil
+}
+
+var moduleDecl = regexp.MustCompile(`(?m)^[ \t]*module[ \t]+([A-Za-z_][A-Za-z0-9_]*)`)
+
+// approvedModel is the approved model source of the Intent, checked against its approved digest.
+func (b *Attempt) approvedModel() ([]byte, error) {
+	m := b.intent.Model
+	if err := b.approvalIntact(); err != nil {
+		return nil, err
+	}
+	if err := b.BaselineIntact(); err != nil {
+		return nil, err
+	}
+	data, err := os.ReadFile(filepath.Join(b.Root, m.Path))
+	if err != nil {
+		return nil, err
+	}
+	sum := sha256.Sum256(data)
+	digest, ok := b.BaselineDigests[m.Path]
+	if b.protected != nil {
+		if after, replaced := b.protected.replacements[m.Path]; replaced {
+			digest, ok = sha(after), true
+		}
+	}
+	if !ok || len(data) == 0 || digest != hex.EncodeToString(sum[:]) {
+		return nil, fmt.Errorf("approved model source is missing, empty or changed")
+	}
+	return data, nil
+}
+
+// owner is the existing maintained owner the approved model describes: the Quint module it
+// declares names a `.kogen/models/<owner>/` directory, other than the slug's own, that holds
+// model.json and model.qnt as regular files.
+func (b *Attempt) owner() (string, bool) {
+	m := b.intent.Model
+	if m == nil || m.None {
+		return "", false
+	}
+	data, err := os.ReadFile(filepath.Join(b.Root, m.Path))
+	if err != nil {
+		return "", false
+	}
+	match := moduleDecl.FindSubmatch(data)
+	if match == nil || string(match[1]) == b.Slug {
+		return "", false
+	}
+	name := string(match[1])
+	for _, file := range []string{"model.json", "model.qnt"} {
+		info, err := os.Lstat(filepath.Join(b.Root, ".kogen/models", name, file))
+		if err != nil || !info.Mode().IsRegular() {
+			return "", false
+		}
+	}
+	return name, true
+}
+
+// promoteOwner updates the existing maintained owner in place: its model.qnt becomes the approved
+// model bytes and its model.json the Intent's Model values with the owner's own model path. No
+// slug-named copy is made. It reports whether the model described an owner.
+func (b *Attempt) promoteOwner() (bool, error) {
+	name, ok := b.owner()
+	if !ok {
+		return false, nil
+	}
+	dir := filepath.Join(b.Root, ".kogen/models", name)
+	refuse := func(err error) error {
+		return sys.Fail("candidate", "model_promotion_refused", fmt.Sprintf("maintained owner %s: %v", dir, err), 1)
+	}
+	data, err := b.approvedModel()
+	if err != nil {
+		return true, refuse(err)
+	}
+	spec := *b.intent.Model
+	spec.Path = filepath.ToSlash(filepath.Join(".kogen/models", name, "model.qnt"))
+	record, err := json.MarshalIndent(spec, "", "  ")
+	if err != nil {
+		return true, refuse(err)
+	}
+	for file, want := range map[string][]byte{"model.qnt": data, "model.json": append(record, '\n')} {
+		path := filepath.Join(dir, file)
+		if have, err := os.ReadFile(path); err == nil && bytes.Equal(have, want) {
+			continue
+		}
+		if err := os.WriteFile(path, want, 0644); err != nil {
+			return true, refuse(err)
+		}
+	}
+	return true, nil
 }

@@ -857,6 +857,14 @@ func (b *Attempt) Verify(ctx context.Context) (verify.Pass, error) {
 	if err != nil {
 		return verify.Pass{}, err
 	}
+	if pass.Tree != "" {
+		if err := b.historyIntact(pass.Tree); err != nil {
+			return verify.Pass{}, err
+		}
+	}
+	if err := b.replay(ctx, &pass); err != nil {
+		return verify.Pass{}, err
+	}
 	b.LastPass = &pass
 	return pass, b.Track()
 }

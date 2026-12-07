@@ -54,6 +54,9 @@ func (b *Attempt) commitApproved(ctx context.Context, ap Approved, restart bool)
 			return false, protectedRefusal(err)
 		}
 	}
+	if err := b.historyIntact(tree); err != nil {
+		return false, err
+	}
 	headTree, err := b.repo.Resolve(b.Start + "^{tree}")
 	if err != nil {
 		return false, err
@@ -61,6 +64,9 @@ func (b *Attempt) commitApproved(ctx context.Context, ap Approved, restart bool)
 	alreadyPresent := tree == headTree
 	commit := b.Start
 	if !alreadyPresent {
+		if err := b.checkReplayEvidence(ctx, pass.Tree); err != nil {
+			return false, err
+		}
 		if err := b.Save(Continuation{Stage: StageCommit, Tree: pass.Tree}); err != nil {
 			return false, err
 		}

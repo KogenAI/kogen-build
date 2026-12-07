@@ -171,6 +171,11 @@ type State struct {
 	// fresh Build starts and kept as recorded through resume. Absent for a project without
 	// .kogen/studio-rules.yaml.
 	StudioRules *StudioRules `json:"studio_rules,omitempty"`
+	// ReplayEvidence is the retained replay evidence directory (relative to the checkout, under
+	// .kogen/local) of the latest verified candidate of an enrolled Intent, and ReplayManifest the
+	// SHA-256 of its manifest. A commit lands only on evidence that still matches this digest.
+	ReplayEvidence string `json:"replay_evidence,omitempty"`
+	ReplayManifest string `json:"replay_manifest,omitempty"`
 }
 
 // ReviewRetry belongs to one exact green candidate tree. Automatic is true once an automatic

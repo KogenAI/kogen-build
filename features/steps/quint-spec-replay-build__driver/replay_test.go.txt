@@ -1,0 +1,451 @@
+package build
+
+import (
+	"encoding/json"
+	"io/fs"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/KogenAI/kogen-coordinator/project"
+	"github.com/KogenAI/kogen-verification/verify"
+)
+
+const (
+	rsOwner = ".kogen/models/owner/model.qnt"
+	rsOther = ".kogen/models/unaffected/model.qnt"
+
+	rsOldModel = `module owner {
+  var expectText: str
+  action init = expectText' = "start"
+  action toAlpha = expectText' = "alpha"
+  action step = toAlpha
+  val Safe = true
+  run pathOneTest = init.then(toAlpha)
+}
+`
+	rsNewModel = `module owner {
+  var expectText: str
+  action init = expectText' = "start"
+  action toAlpha = expectText' = "alpha"
+  action toBeta = expectText' = "beta"
+  action step = any { toAlpha, toBeta }
+  val Safe = true
+  run pathOneTest = init.then(toAlpha)
+  run pathTwoTest = init.then(toAlpha).then(toBeta)
+}
+`
+	rsGood = `module unaffected {
+  var n: int
+  action init = n' = 0
+  action step = n' = n
+  val Safe = true
+}
+`
+	rsRed = `module unaffected {
+  var n: int
+  action init = n' = 0
+  action step = n' = n
+  val Safe = false
+}
+`
+	// The Quint wrapper records each invocation, answers typecheck and run itself (a model holding
+	// `val Safe = false` violates its invariant) and delegates `test` to the real Quint.
+	rsWrapper = `const fs=require('fs'),cp=require('child_process');
+const a=process.argv.slice(2);
+fs.appendFileSync(process.env.RS_QTRACE,JSON.stringify(a)+'\n');
+if(a[0]==='--version'){console.log('0.0.0-wrapper');process.exit(0);}
+if(a[0]==='typecheck'||a[0]==='run'){
+  const src=fs.readFileSync(a[1],'utf8');
+  if(a[0]==='run'&&/val Safe = false/.test(src)){console.log('[violation] Invariant violated');process.exit(1);}
+  process.exit(0);
+}
+const r=cp.spawnSync(process.execPath,[process.env.RS_REAL_QUINT,...a],{stdio:'inherit'});
+process.exit(r.status===null?1:r.status);
+`
+)
+
+func rsImpl(beta string) string {
+	return "case \"$1\" in\npathOneTest) echo alpha;;\npathTwoTest) echo " + beta + ";;\nesac\n"
+}
+
+func rsNative(trace, version string) string {
+	return "# native driver v" + version + "\n[ -n \"$1\" ] || exit 0\necho \"$1\" >> '" + trace + "'\nsh ./impl.sh \"$1\"\n"
+}
+
+func rsRecord(t *testing.T, owner, seed string) string {
+	t.Helper()
+	b, err := json.Marshal(project.ModelSpec{Path: ".kogen/models/" + owner + "/model.qnt", Invariants: []string{"Safe"}, Seed: seed, Samples: "3", Steps: "4"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(b) + "\n"
+}
+
+type rsFx struct {
+	e      *env
+	start  string
+	trace  string
+	qtrace string
+	node   string
+	wrap   string
+}
+
+// rsTools names the real Node and the Quint wrapper that records each invocation.
+func rsTools(t *testing.T, e *env) (node, wrap, qtrace string) {
+	t.Helper()
+	aux := t.TempDir()
+	node, real := os.Getenv("KOGEN_NODE"), os.Getenv("KOGEN_QUINT")
+	if node == "" || real == "" {
+		t.Fatal("KOGEN_NODE and KOGEN_QUINT must name the Node runtime and the Quint CLI")
+	}
+	wrap, qtrace = filepath.Join(aux, "quint-wrap.js"), filepath.Join(aux, "quint.trace")
+	writeFile(t, wrap, rsWrapper, 0o644)
+	e.extraEnv = append(e.extraEnv, "RS_QTRACE="+qtrace, "RS_REAL_QUINT="+real)
+	return node, wrap, qtrace
+}
+
+// newRsFx makes an enrolled fixture: two maintained owners and one approved historical Intent are
+// committed; the approved Intent carries the updated spec of the owner in its own folder (the only
+// uncommitted files are the Intent's) and declares the replay paths.
+func newRsFx(t *testing.T, paths []string) *rsFx {
+	t.Helper()
+	f := &rsFx{trace: filepath.Join(t.TempDir(), "native.trace")}
+	f.e = newEnv(t, func(c *project.Config) {
+		c.Checks = []project.Check{{Name: "replay-driver", Run: "sh native.sh"}}
+	})
+	e := f.e
+	f.node, f.wrap, f.qtrace = rsTools(t, e)
+	e.write("impl.sh", rsImpl("start"))
+	e.write("native.sh", rsNative(f.trace, "1"))
+	e.write(rsOwner, rsOldModel)
+	e.write(".kogen/models/owner/model.json", rsRecord(t, "owner", "7"))
+	e.write(rsOther, rsGood)
+	e.write(".kogen/models/unaffected/model.json", rsRecord(t, "unaffected", "5"))
+	e.write(".kogen/intents/earlier/intent.md", "# Earlier\n\nApproved historical Intent.\n")
+	e.write("features/steps/earlier__steps.js", "// approved historical step\n")
+	e.run("git", "add", "-A")
+	e.run("git", "commit", "-qm", "maintained owners and history")
+
+	orig := e.read(project.IntentMDPath(testSlug))
+	e.write(project.ModelPath(testSlug), rsNewModel)
+	e.write(project.IntentMDPath(testSlug), strings.Replace(orig, "not applicable — no model for this fixture", project.ModelPath(testSlug)+" invariants=Safe seed=11 samples=3 steps=4", 1))
+	spec := project.ReplaySpec{Version: project.ReplayVersion, Slug: testSlug, Inputs: []string{}}
+	for _, p := range paths {
+		spec.Obligations = append(spec.Obligations, project.ReplayObligation{Path: p, Check: "replay-driver"})
+	}
+	b, err := project.EncodeReplaySpec(spec, testSlug)
+	if err != nil {
+		t.Fatal(err)
+	}
+	e.write(project.ReplaySpecPath(testSlug), string(b))
+	e.approve()
+	f.start = e.head()
+	return f
+}
+
+func (f *rsFx) writes(beta string, extra ...any) []any {
+	args := []any{
+		"write_file", map[string]any{"path": "impl.sh", "content": rsImpl(beta)},
+		"write_file", map[string]any{"path": "native.sh", "content": rsNative(f.trace, "2")},
+	}
+	return append(args, extra...)
+}
+
+func (f *rsFx) land(beta string, extra ...any) handler {
+	args := append(f.writes(beta, extra...), "finish", map[string]any{"summary": "done"})
+	return f.e.prov.calls(args...)
+}
+
+func (f *rsFx) tools(in *Input)             { in.Deps.Tools = verify.Tools{Node: f.node, Quint: f.wrap} }
+func (f *rsFx) resumeTools(in *ResumeInput) { in.Deps.Tools = verify.Tools{Node: f.node, Quint: f.wrap} }
+
+// interrupted starts a Build with the Quint tools, plays first, hangs the next provider request and
+// interrupts it there, as interruptedAtRequest does for a tool-free Build.
+func (f *rsFx) interrupted(t *testing.T, first handler) string {
+	t.Helper()
+	e := f.e
+	opened := make(chan struct{})
+	e.prov.then(first, hang(opened))
+	a, done := e.start(f.tools)
+	select {
+	case <-opened:
+	case <-time.After(40 * time.Second):
+		t.Fatalf("the Build never reached its second provider request\n%s", rsText(a))
+	}
+	a.s.Interrupt("SIGINT")
+	<-done
+	eq(t, "interrupted exit", a.exit, 130)
+	return e.onlyRun()
+}
+
+func rsText(a *attempt) string { return a.shown() + "\n" + a.errs.String() }
+
+func rsCalls(t *testing.T, path string) [][]string {
+	t.Helper()
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var calls [][]string
+	for _, line := range strings.Split(strings.TrimSpace(string(data)), "\n") {
+		var args []string
+		if err := json.Unmarshal([]byte(line), &args); err != nil {
+			t.Fatal(err)
+		}
+		calls = append(calls, args)
+	}
+	return calls
+}
+
+func rsRan(calls [][]string, verb, model string) bool {
+	for _, c := range calls {
+		if len(c) > 1 && c[0] == verb && c[1] == model {
+			return true
+		}
+	}
+	return false
+}
+
+func rsEvidenceDir(t *testing.T, root string) string {
+	t.Helper()
+	var dir string
+	filepath.WalkDir(filepath.Join(root, ".kogen/local"), func(p string, d fs.DirEntry, err error) error {
+		if err == nil && !d.IsDir() && d.Name() == project.ReplayManifestName && dir == "" {
+			dir = filepath.Dir(p)
+		}
+		return nil
+	})
+	if dir == "" {
+		t.Fatalf("no retained replay evidence (%s) under .kogen/local", project.ReplayManifestName)
+	}
+	return dir
+}
+
+var rsPaths = []string{"pathOneTest", "pathTwoTest"}
+
+func TestReplayLand(t *testing.T) {
+	t.Parallel()
+	f := newRsFx(t, rsPaths)
+	e := f.e
+	earlier := e.run("git", "show", "HEAD:.kogen/intents/earlier/intent.md")
+	other := e.run("git", "show", "HEAD:.kogen/models/unaffected/model.json")
+	e.prov.then(f.land("beta"))
+	a := e.build(f.tools)
+	if a.exit != 0 {
+		t.Fatalf("exit %d\n%s", a.exit, rsText(a))
+	}
+	eq(t, "commits", e.gitOut("rev-list", "--count", f.start+"..HEAD"), "1")
+	contains(t, "active acceptance", a.out.String(), "acceptance 2/2")
+	for p, want := range map[string]string{"impl.sh": rsImpl("beta"), "native.sh": rsNative(f.trace, "2"), rsOwner: rsNewModel} {
+		eq(t, p+" at HEAD", e.run("git", "show", "HEAD:"+p), want)
+		eq(t, p+" in checkout", e.read(p), want)
+	}
+	var spec project.ModelSpec
+	if err := json.Unmarshal([]byte(e.run("git", "show", "HEAD:.kogen/models/owner/model.json")), &spec); err != nil {
+		t.Fatal(err)
+	}
+	if spec.Path != rsOwner || spec.Seed != "11" || strings.Join(spec.Invariants, ",") != "Safe" || spec.Samples != "3" || spec.Steps != "4" {
+		t.Fatalf("owner record not updated in place: %#v", spec)
+	}
+	changed := e.gitOut("diff", "--name-only", f.start, "HEAD")
+	for _, p := range []string{"impl.sh", "native.sh", rsOwner, ".kogen/models/owner/model.json"} {
+		contains(t, "changed files", changed, p)
+	}
+	lacks(t, "changed files", changed, ".kogen/models/"+testSlug)
+	lacks(t, "changed files", changed, ".kogen/intents/earlier")
+	eq(t, "owners", e.gitOut("ls-tree", "--name-only", "HEAD", ".kogen/models/"), ".kogen/models/owner\n.kogen/models/unaffected")
+	eq(t, "historical Intent", e.run("git", "show", "HEAD:.kogen/intents/earlier/intent.md"), earlier)
+	eq(t, "unaffected record", e.run("git", "show", "HEAD:.kogen/models/unaffected/model.json"), other)
+	native, err := os.ReadFile(f.trace)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, p := range rsPaths {
+		contains(t, "native driver replay", string(native), p)
+	}
+	calls := rsCalls(t, f.qtrace)
+	for _, m := range []string{rsOwner, rsOther} {
+		if !rsRan(calls, "run", m) {
+			t.Fatalf("model %s was not checked: %v", m, calls)
+		}
+	}
+	if !rsRan(calls, "test", project.ModelPath(testSlug)) && !rsRan(calls, "test", rsOwner) {
+		t.Fatalf("no Quint witnesses were emitted for the owner's spec: %v", calls)
+	}
+	if st := e.gitOut("status", "--porcelain"); st != "" {
+		t.Fatalf("checkout differs from the landed commit: %s", st)
+	}
+}
+
+func TestReplayRefused(t *testing.T) {
+	t.Parallel()
+	cases := []struct {
+		name  string
+		paths []string
+		beta  string
+		extra []any
+		want  []string
+	}{
+		{"omitted", []string{"pathOneTest", "pathTwoTest", "pathThreeTest"}, "beta", nil, []string{"pathThreeTest", "replay-driver"}},
+		{"divergent", rsPaths, "gamma", nil, []string{"pathTwoTest", "replay-driver"}},
+		{"red", rsPaths, "beta", []any{"write_file", map[string]any{"path": rsOther, "content": rsRed}}, []string{rsOther}},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			t.Parallel()
+			f := newRsFx(t, c.paths)
+			e := f.e
+			e.prov.then(f.land(c.beta, c.extra...))
+			a := e.build(f.tools)
+			text := rsText(a)
+			if a.exit == 0 {
+				t.Fatalf("%s was not refused\n%s", c.name, text)
+			}
+			for _, w := range c.want {
+				contains(t, "refusal", text, w)
+			}
+			eq(t, "head", e.head(), f.start)
+			eq(t, "commits", e.gitOut("rev-list", "--count", f.start+"..HEAD"), "0")
+		})
+	}
+}
+
+func TestReplayRepair(t *testing.T) {
+	t.Parallel()
+	f := newRsFx(t, rsPaths)
+	e := f.e
+	id := f.interrupted(t, e.prov.calls(f.writes("beta")...))
+	repair := func(beta string) handler {
+		return e.prov.calls("write_file", map[string]any{"path": "impl.sh", "content": rsImpl(beta)}, "submit_review", map[string]any{"verdict": "approve", "findings": []any{}})
+	}
+	e.prov.replace(e.prov.calls("finish", map[string]any{"summary": "done"}), repair("gamma"), repair("beta"))
+	r := e.resume(id, useRealReviewerOnResume, f.resumeTools)
+	if r.exit != 0 {
+		t.Fatalf("exit %d\n%s", r.exit, rsText(r))
+	}
+	eq(t, "commits", e.gitOut("rev-list", "--count", f.start+"..HEAD"), "1")
+	eq(t, "impl.sh at HEAD", e.run("git", "show", "HEAD:impl.sh"), rsImpl("beta"))
+	reqs := e.prov.reviewRequests()
+	if len(reqs) != 2 {
+		t.Fatalf("want the same reviewer asked twice, got %d review requests", len(reqs))
+	}
+	input := requestInput(reqs[1])
+	text := input[len(input)-1].(map[string]any)["content"].(string)
+	contains(t, "second review request", text, "Final verification of your repairs failed.")
+	contains(t, "second review request", text, "pathTwoTest")
+}
+
+func rsCommitFailed(t *testing.T, f *rsFx) string {
+	t.Helper()
+	e := f.e
+	e.failingSigner()
+	e.prov.then(f.land("beta"))
+	a := e.build(f.tools)
+	eq(t, "exit", a.exit, 3)
+	eq(t, "head", e.head(), f.start)
+	return e.onlyRun()
+}
+
+func TestReplayRetry(t *testing.T) {
+	t.Parallel()
+	f := newRsFx(t, rsPaths)
+	e := f.e
+	id := rsCommitFailed(t, f)
+	dir := rsEvidenceDir(t, e.root)
+	backup := filepath.Join(t.TempDir(), "evidence")
+	e.run("cp", "-a", dir, backup)
+	e.fixSigner()
+	refused := func(what string) {
+		t.Helper()
+		r := e.resume(id, f.resumeTools)
+		if r.exit == 0 {
+			t.Fatalf("Resume committed with %s replay evidence\n%s", what, rsText(r))
+		}
+		eq(t, "head with "+what+" evidence", e.head(), f.start)
+	}
+	restore := func() {
+		t.Helper()
+		if err := os.RemoveAll(dir); err != nil {
+			t.Fatal(err)
+		}
+		e.run("cp", "-a", backup, dir)
+	}
+	// missing evidence
+	if err := os.RemoveAll(dir); err != nil {
+		t.Fatal(err)
+	}
+	refused("missing")
+	// changed evidence: an artifact beside the manifest differs from its recorded digest
+	restore()
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	changed := false
+	for _, en := range entries {
+		if !en.IsDir() && en.Name() != project.ReplayManifestName {
+			p := filepath.Join(dir, en.Name())
+			old, err := os.ReadFile(p)
+			if err != nil {
+				t.Fatal(err)
+			}
+			writeFile(t, p, string(old)+"tampered\n", 0o644)
+			changed = true
+			break
+		}
+	}
+	if !changed {
+		t.Fatalf("evidence directory %s has no artifact beside the manifest", dir)
+	}
+	refused("changed")
+	// intact evidence: the saved tree is committed once and never twice
+	restore()
+	requests := e.prov.count()
+	r := e.resume(id, f.resumeTools)
+	if r.exit != 0 {
+		t.Fatalf("exit %d\n%s", r.exit, rsText(r))
+	}
+	eq(t, "commits", e.gitOut("rev-list", "--count", f.start+"..HEAD"), "1")
+	eq(t, "provider requests", e.prov.count(), requests)
+	eq(t, "impl.sh at HEAD", e.run("git", "show", "HEAD:impl.sh"), rsImpl("beta"))
+	e.resume(id, f.resumeTools)
+	eq(t, "commits after a second Resume", e.gitOut("rev-list", "--count", f.start+"..HEAD"), "1")
+}
+
+func TestReplayHistory(t *testing.T) {
+	t.Parallel()
+	t.Run("edit", func(t *testing.T) {
+		t.Parallel()
+		f := newRsFx(t, rsPaths)
+		e := f.e
+		intent, step := ".kogen/intents/earlier/intent.md", "features/steps/earlier__steps.js"
+		before := [2]string{e.run("git", "show", "HEAD:"+intent), e.run("git", "show", "HEAD:"+step)}
+		e.prov.then(f.land("beta",
+			"write_file", map[string]any{"path": intent, "content": "tampered\n"},
+			"write_file", map[string]any{"path": step, "content": "// tampered\n"}))
+		a := e.build(f.tools)
+		if a.exit == 0 {
+			t.Fatalf("the history edit was not refused\n%s", rsText(a))
+		}
+		contains(t, "refusal", rsText(a), intent)
+		eq(t, "head", e.head(), f.start)
+		eq(t, "historical Intent at HEAD", e.run("git", "show", "HEAD:"+intent), before[0])
+		eq(t, "historical step at HEAD", e.run("git", "show", "HEAD:"+step), before[1])
+	})
+	t.Run("modelfree", func(t *testing.T) {
+		t.Parallel()
+		e := newEnv(t)
+		node, wrap, _ := rsTools(t, e)
+		e.prov.then(landScript(e.prov)...)
+		a := e.build(func(in *Input) { in.Deps.Tools = verify.Tools{Node: node, Quint: wrap} })
+		if a.exit != 0 {
+			t.Fatalf("exit %d\n%s", a.exit, rsText(a))
+		}
+		if _, err := os.Stat(filepath.Join(e.root, ".kogen/models")); !os.IsNotExist(err) {
+			t.Fatalf("model storage was generated: %v", err)
+		}
+	})
+}
