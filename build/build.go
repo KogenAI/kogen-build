@@ -46,6 +46,7 @@ type Attempt struct {
 	reviewReceipt  map[string]any
 	reviewDecision string
 	reviewEvidence any
+	rx002Fed       bool // RX-002: the one review-blocker feedback round was used
 
 	s               *sys.Session
 	blockerNote     string // invalid external blocker claim to prefix the next feedback

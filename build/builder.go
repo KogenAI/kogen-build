@@ -416,6 +416,12 @@ func withNotice(notice, feedback string) string {
 // feedback that goes back to the builder ends with the finish reminder.
 func (b *Attempt) verifyAndReview(ctx context.Context, builderPass bool) (string, bool, error) {
 	feedback, landed, err := route.Cycle(ctx, steps{b}, builderPass)
+	if e, ok := sys.AsError(err); ok && expOn("RX-002") && !b.rx002Fed && e.Class == "candidate" && e.Reason == "review_blocked" {
+		// RX-002: the first "changes" verdict goes back to the builder as one extra round.
+		b.rx002Fed, b.reviewDecision = true, ""
+		return "Independent review returned changes. Resolve these blockers, then finish again:\n" +
+			strings.Join(e.Lines, "\n") + "\n\n" + finishReminder, false, nil
+	}
 	if err != nil || landed {
 		return feedback, landed, err
 	}
