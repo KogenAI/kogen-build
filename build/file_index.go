@@ -10,8 +10,7 @@ import (
 )
 
 // fileIndexBytes is the fixed bound of the builder brief's file index, counted from its
-// "# Files" heading to the end of Dynamic's index section. It is also the threshold below
-// which the whole listing is shown verbatim. It is a constant, not a setting.
+// "# Files" heading to the end of Dynamic's index section. It is a constant, not a setting.
 const fileIndexBytes = 65536
 
 const fileIndexNotice = "The omitted paths still exist in the repository: they remain readable and searchable " +
@@ -46,16 +45,97 @@ func displayPath(p string) string {
 }
 
 // fileIndex is the index section of the builder brief's Dynamic part for the output of
-// `git ls-files -z --cached --others --exclude-standard`: each path followed by NUL. A listing
-// whose display fits fileIndexBytes is shown verbatim, one path per line; a larger one becomes a deterministic bounded index: the true path counts,
-// every required path (the protected baseline and the Intent's acceptance paths) listed
-// individually, a breadth-first selection of other paths across directories, and the omitted
-// paths counted per disjoint directory. The result depends only on the path set.
-func fileIndex(listing string, required []string) string {
-	return fileIndexBound(listing, required, fileIndexBytes)
+// `git ls-files -z --cached --others --exclude-standard`: each path followed by NUL. It lists
+// the paths the Intent's text names (see namedPaths) and no other: the true path counts, the
+// listed paths, and the omitted paths counted per disjoint directory. When the named paths
+// alone exceed the bound, a deterministic breadth-first selection among them applies. The
+// result depends only on the path set and the Intent text.
+func fileIndex(listing, intentText string) string {
+	return fileIndexBound(listing, intentText, fileIndexBytes)
 }
 
-func fileIndexBound(listing string, required []string, bound int) string {
+// intentNamingText is the Intent's text without its Acceptance: list, which does not name paths.
+func intentNamingText(text string) string {
+	lines := strings.Split(text, "\n")
+	for i, l := range lines {
+		if strings.TrimSpace(l) != "Acceptance:" {
+			continue
+		}
+		end, listed := i+1, false
+		active := false
+		for ; end < len(lines); end++ {
+			l := lines[end]
+			if strings.HasPrefix(l, "#") {
+				break
+			}
+			if strings.TrimSpace(l) == "" {
+				if listed {
+					break
+				}
+				active = false
+				continue
+			}
+			if strings.HasPrefix(l, "- ") || strings.HasPrefix(l, "* ") || strings.HasPrefix(l, "+ ") {
+				listed, active = true, true
+			} else if !active || (len(l) > 0 && l[0] != ' ' && l[0] != '\t') {
+				break
+			}
+		}
+		return strings.Join(lines[:i], "\n") + "\n" + strings.Join(lines[end:], "\n")
+	}
+	return text
+}
+
+// namedPaths are the repository paths (sorted, unique) that the Intent's text names: a
+// whitespace-separated token, stripped of surrounding backticks, quotes, parentheses and
+// trailing , . ; :, that equals a path names that file, and one that equals a directory
+// containing paths (with or without a trailing slash) names every path below it.
+func namedPaths(paths []string, intentText string) []string {
+	exact := map[string]bool{}
+	for _, p := range paths {
+		exact[p] = true
+	}
+	dirs := map[string]bool{}
+	for _, p := range paths {
+		for d := path.Dir(p); d != "."; d = path.Dir(d) {
+			if dirs[d] {
+				break
+			}
+			dirs[d] = true
+		}
+	}
+	files := map[string]bool{}
+	named := map[string]bool{}
+	for _, tok := range strings.Fields(intentNamingText(intentText)) {
+		tok = strings.TrimLeft(tok, "`\"'(")
+		tok = strings.TrimRight(tok, "`\"'(),.;:")
+		if tok == "" {
+			continue
+		}
+		if exact[tok] {
+			files[tok] = true
+		}
+		if d := strings.TrimSuffix(tok, "/"); d != "" && dirs[d] {
+			named[d+"/"] = true
+		}
+	}
+	var out []string
+	for _, p := range paths {
+		if files[p] {
+			out = append(out, p)
+			continue
+		}
+		for d := range named {
+			if strings.HasPrefix(p, d) {
+				out = append(out, p)
+				break
+			}
+		}
+	}
+	return out
+}
+
+func fileIndexBound(listing, intentText string, bound int) string {
 	paths := strings.Split(listing, "\x00")
 	if paths[len(paths)-1] == "" {
 		paths = paths[:len(paths)-1]
@@ -63,24 +143,10 @@ func fileIndexBound(listing string, required []string, bound int) string {
 	if listing == "\x00" {
 		paths = nil
 	}
-	var full strings.Builder
-	full.WriteString("# Files\n\n")
-	for _, p := range paths {
-		full.WriteString(displayPath(p) + "\n")
-	}
-	if full.Len() <= bound {
-		return full.String()
-	}
 	sort.Strings(paths)
 	paths = slices.Compact(paths)
 
-	must := map[string]bool{}
-	for _, p := range required {
-		if _, found := slices.BinarySearch(paths, p); found {
-			must[p] = true
-		}
-	}
-	// The other paths, by rank inside their directory first so that every directory is
+	// The named paths, by rank inside their directory first so that every directory is
 	// represented before any is listed twice, then by directory and path.
 	type cand struct {
 		rank     int
@@ -88,10 +154,7 @@ func fileIndexBound(listing string, required []string, bound int) string {
 	}
 	var cands []cand
 	seen := map[string]int{}
-	for _, p := range paths {
-		if must[p] {
-			continue
-		}
+	for _, p := range namedPaths(paths, intentText) {
 		d := path.Dir(p)
 		cands = append(cands, cand{seen[d], d, p})
 		seen[d]++
@@ -109,9 +172,6 @@ func fileIndexBound(listing string, required []string, bound int) string {
 
 	render := func(extra, depth int) (string, int) {
 		listed := map[string]bool{}
-		for p := range must {
-			listed[p] = true
-		}
 		for _, c := range cands[:extra] {
 			listed[c.key] = true
 		}
@@ -128,7 +188,7 @@ func fileIndexBound(listing string, required []string, bound int) string {
 		b.WriteString("# Files\n\n")
 		fmt.Fprintf(&b, "total paths: %d\nlisted paths: %d\nomitted paths: %d\n\n%s\n\n", len(paths), len(shown), len(paths)-len(shown), fileIndexNotice)
 		b.WriteString("## Listed paths\n")
-		if len(paths) > 0 {
+		if len(shown) > 0 {
 			b.WriteString(strings.Join(shown, "\n") + "\n")
 		}
 		if root.total > 0 {
@@ -164,6 +224,18 @@ func fileIndexBound(listing string, required []string, bound int) string {
 			}
 		}
 		return lo
+	}
+	// List every named path when the complete scoped index fits.
+	if all, _ := render(len(cands), 1); len(all) <= bound {
+		best := all
+		for depth := 2; ; depth++ {
+			out, _ := render(len(cands), depth)
+			if len(out) > bound || out == best {
+				break
+			}
+			best = out
+		}
+		return best
 	}
 	lo := breadth(1)
 	best, _ := render(lo, 1)
@@ -273,7 +345,6 @@ func (b *Attempt) fitInventory(input []any, fits func([]any) (bool, error)) ([]a
 	if err != nil {
 		return nil, err
 	}
-	required := append(slices.Clone(b.Baseline), b.intent.Acceptance...)
 	replace := func(index string) []any {
 		result := slices.Clone(input)
 		m := map[string]any{}
@@ -291,12 +362,12 @@ func (b *Attempt) fitInventory(input []any, fits func([]any) (bool, error)) ([]a
 		result[0] = m
 		return result
 	}
-	// The minimal bounded index retains every required path and truthful omission counts.
+	// The minimal bounded index keeps truthful omission counts.
 	guidance := "Omitted paths can be listed and searched with shell (git ls-files and git grep), and read with read_file.\n\n"
 	withGuidance := func(index string) string {
 		return strings.Replace(index, "# Files\n\n", "# Files\n\n"+guidance, 1)
 	}
-	minimal := withGuidance(fileIndexBound(listing, required, 0))
+	minimal := withGuidance(fileIndexBound(listing, b.intent.Text, 0))
 	candidate := replace(minimal)
 	yes, err := fits(candidate)
 	if err != nil {
@@ -317,7 +388,7 @@ func (b *Attempt) fitInventory(input []any, fits func([]any) (bool, error)) ([]a
 	lo, hi := 0, fileIndexBytes
 	for lo < hi {
 		mid := (lo + hi + 1) / 2
-		index := withGuidance(fileIndexBound(listing, required, mid))
+		index := withGuidance(fileIndexBound(listing, b.intent.Text, mid))
 		candidate = replace(index)
 		yes, err = fits(candidate)
 		if err != nil {

@@ -7,8 +7,8 @@ import (
 	"testing"
 )
 
-// A repository with thousands of top-level directories cannot name each of them within the
-// bound: the index still stays bounded and its counts stay true.
+// An Intent that names thousands of top-level directories cannot list every path under them
+// within the bound: the index still stays bounded and its counts stay true.
 func TestFileIndexVeryWideRepositoryStaysBounded(t *testing.T) {
 	t.Parallel()
 	var sb strings.Builder
@@ -19,12 +19,16 @@ func TestFileIndexVeryWideRepositoryStaysBounded(t *testing.T) {
 			total++
 		}
 	}
-	out := fileIndex(sb.String(), []string{"dir-00001-with-a-long-name/file-01.txt"})
+	var naming []string
+	for d := 0; d < 3000; d++ {
+		naming = append(naming, fmt.Sprintf("dir-%05d-with-a-long-name", d))
+	}
+	out := fileIndex(sb.String(), strings.Join(naming, " "))
 	if len(out) > fileIndexBytes {
 		t.Fatalf("index is %d bytes, want at most %d", len(out), fileIndexBytes)
 	}
-	if !strings.Contains(out, fmt.Sprintf("total paths: %d\n", total)) || !strings.Contains(out, "dir-00001-with-a-long-name/file-01.txt\n") {
-		t.Fatalf("index lost the true total or a required path:\n%.600s", out)
+	if !strings.Contains(out, fmt.Sprintf("total paths: %d\n", total)) || !strings.Contains(out, "dir-00000-with-a-long-name/file-00.txt\n") {
+		t.Fatalf("index lost the true total or a named path:\n%.600s", out)
 	}
 }
 
@@ -39,7 +43,8 @@ func TestFileIndexOmissionAccountingAndInputOrder(t *testing.T) {
 			fmt.Sprintf("other/nested/file-%04d.txt", i))
 	}
 	required := []string{"root-file-1799.txt", "source/direct-file-1799.txt", "source/nested/deeper/file-1799.txt"}
-	out := fileIndex(strings.Join(paths, "\x00")+"\x00", required)
+	naming := strings.Join(required, " ")
+	out := fileIndex(strings.Join(paths, "\x00")+"\x00", naming)
 	if len(out) > fileIndexBytes {
 		t.Fatalf("index is %d bytes, want at most %d", len(out), fileIndexBytes)
 	}
@@ -47,7 +52,7 @@ func TestFileIndexOmissionAccountingAndInputOrder(t *testing.T) {
 	for i, p := range paths {
 		reversed[len(paths)-1-i] = p
 	}
-	if reordered := fileIndex(strings.Join(reversed, "\x00")+"\x00", required); reordered != out {
+	if reordered := fileIndex(strings.Join(reversed, "\x00")+"\x00", naming); reordered != out {
 		t.Fatal("reordering the same listing changed the complete index")
 	}
 
@@ -65,7 +70,7 @@ func TestFileIndexOmissionAccountingAndInputOrder(t *testing.T) {
 	}
 	for _, p := range required {
 		if !listed[p] {
-			t.Errorf("required path %q is not individually listed", p)
+			t.Errorf("named path %q is not individually listed", p)
 		}
 	}
 	omitted := map[string]int{}
@@ -125,7 +130,7 @@ func TestFileIndexOmissionAccountingAndInputOrder(t *testing.T) {
 func TestFileIndexControlCharacters(t *testing.T) {
 	path := "docs/new\nline/tab\tend/return\rend/slash\\end/unit\x1fend.txt"
 	ordinary := "docs/café.txt"
-	out := fileIndex(path+"\x00"+ordinary+"\x00", nil)
+	out := fileIndex(path+"\x00"+ordinary+"\x00", "docs")
 
 	cases := []struct{ name, escaped, raw string }{
 		{"newline", `new\nline`, "new\nline"},
@@ -161,21 +166,17 @@ func TestFileIndexEmptyAccounting(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			var required []string
+			naming := ""
 			count := 0
 			rows := ""
 			if tc.path != "" {
-				required = []string{tc.path}
+				naming = tc.path
 				count = 1
 				rows = tc.path + "\n"
 			}
-			wantFull := "# Files\n\n" + rows
-			if got := fileIndex(tc.listing, required); got != wantFull {
-				t.Errorf("full index = %q, want %q", got, wantFull)
-			}
 			wantCompact := fmt.Sprintf("# Files\n\ntotal paths: %d\nlisted paths: %d\nomitted paths: 0\n\n%s\n\n## Listed paths\n%s", count, count, fileIndexNotice, rows)
-			if got := fileIndexBound(tc.listing, required, 0); got != wantCompact {
-				t.Errorf("compact index = %q, want %q", got, wantCompact)
+			if got := fileIndex(tc.listing, naming); got != wantCompact {
+				t.Errorf("index = %q, want %q", got, wantCompact)
 			}
 		})
 	}
@@ -204,7 +205,7 @@ func TestDisplayPathEscapesBackslashWithoutControlCharacter(t *testing.T) {
 			t.Errorf("displayPath(%q) = %q, want %q", tc.path, got, tc.want)
 		}
 	}
-	out := fileIndex("a\\b\x00", nil)
+	out := fileIndex("a\\b\x00", "`a\\b`")
 	if !strings.Contains(out, "\n"+`a\\b`+"\n") {
 		t.Errorf("index does not show the escaped backslash: %q", out)
 	}
@@ -220,5 +221,33 @@ func TestDisplayPathOrdinaryPathsUnchanged(t *testing.T) {
 		if got := displayPath(p); got != want {
 			t.Errorf("displayPath(%q) = %q, want %q", p, got, want)
 		}
+	}
+}
+
+func TestNamedPathsFollowTheIntentTextOnly(t *testing.T) {
+	paths := []string{"README.md", "build/a.go", "build/sub/b.go", "docs/notes.md", "features/steps/s.js"}
+	intent := "# T\n\nAcceptance:\n- features/steps/s.js\n- docs/notes.md\n\nChange (`build/`), then \"README.md\"; not buil or doc.\n\n## Tests\n- x\n"
+	got := namedPaths(paths, intent)
+	want := []string{"README.md", "build/a.go", "build/sub/b.go"}
+	if strings.Join(got, ",") != strings.Join(want, ",") {
+		t.Fatalf("named %q, want %q", got, want)
+	}
+}
+
+func TestFileIndexListsAllNamedPathsWhenTheyFit(t *testing.T) {
+	var listing strings.Builder
+	for i := 0; i < 2000; i++ {
+		fmt.Fprintf(&listing, "build/file-%04d.txt\x00", i)
+	}
+	out := fileIndex(listing.String(), "build")
+	if !strings.Contains(out, "listed paths: 2000\n") {
+		t.Fatalf("named paths omitted despite fitting: %.200s", out)
+	}
+}
+
+func TestNamingResumesAfterAcceptanceList(t *testing.T) {
+	out := fileIndex("accepted.txt\x00build/a.go\x00", "Acceptance:\n- accepted.txt\nChange build now.\n")
+	if !strings.Contains(out, "\nbuild/a.go\n") || strings.Contains(out, "\naccepted.txt\n") {
+		t.Fatalf("wrong scoped index: %s", out)
 	}
 }

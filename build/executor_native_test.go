@@ -140,7 +140,7 @@ func TestNativeFirstRequestCarriesTheOpeningInput(t *testing.T) {
 	stable, dynamic := blocks[0].(map[string]any)["text"].(string), blocks[1].(map[string]any)["text"].(string)
 	contains(t, "stable", stable, "# Intent: Preserve the fixture")
 	contains(t, "stable", stable, "# Protected paths")
-	if !strings.HasPrefix(dynamic, "# Files\n\n") || !strings.Contains(dynamic, "\nREADME.md\n") {
+	if !strings.HasPrefix(dynamic, "# Files\n\n") || !strings.Contains(dynamic, "\napp.txt\n") || strings.Contains(dynamic, "\nREADME.md\n") {
 		t.Fatalf("dynamic %q", dynamic)
 	}
 }

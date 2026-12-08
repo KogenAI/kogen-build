@@ -1,0 +1,161 @@
+package build
+
+import (
+	"os"
+	"path/filepath"
+	"slices"
+	"sort"
+	"strconv"
+	"strings"
+	"testing"
+
+	"github.com/KogenAI/kogen-coordinator/git"
+	"github.com/KogenAI/kogen-coordinator/project"
+)
+
+const openingReadmeSentence = "OPENING-README-SENTENCE-7731 explains how the fixture project works."
+
+// newOpeningFixture builds a small repository and one Attempt that composes the real builder
+// brief. The Intent's prose is naming. No provider is used.
+func newOpeningFixture(t *testing.T, naming string) (*Attempt, []string) {
+	t.Helper()
+	dir := physical(t, t.TempDir())
+	env := isolatedEnv()
+	initGit(t, dir, env)
+	writeFile(t, filepath.Join(dir, "README.md"), "# Fixture project\n\n"+openingReadmeSentence+"\n", 0o644)
+	writeFile(t, filepath.Join(dir, "src/main.go"), "package main\n", 0o644)
+	writeFile(t, filepath.Join(dir, "docs/notes.md"), "notes\n", 0o644)
+	writeFile(t, filepath.Join(dir, "build/a.go"), "package build\n", 0o644)
+	writeFile(t, filepath.Join(dir, "build/sub/b.go"), "package sub\n", 0o644)
+	writeFile(t, filepath.Join(dir, ".kogen/project.yaml"), "checks: []\n", 0o644)
+	writeFile(t, filepath.Join(dir, ".kogen/intents/fixture/intent.md"), "# Fixture\nSlug: fixture\nModel: not applicable — fixture\n\nAcceptance:\n- .kogen/intents/fixture/acceptance.feature\n- features/steps/s.js\n\n"+naming+"\n\n## Tests\n- one: unit\n", 0o644)
+	writeFile(t, filepath.Join(dir, ".kogen/intents/fixture/acceptance.feature"), "Feature: F\n  Scenario: S\n    Given a thing\n", 0o644)
+	writeFile(t, filepath.Join(dir, "features/steps/s.js"), "// steps\n", 0o644)
+	r := git.New(dir, env)
+	listing, err := r.OK("ls-files", "-z", "--cached", "--others", "--exclude-standard")
+	if err != nil {
+		t.Fatal(err)
+	}
+	all := strings.Split(strings.TrimSuffix(listing, "\x00"), "\x00")
+	intent, err := project.LoadIntent(dir, "fixture")
+	if err != nil {
+		t.Fatal(err)
+	}
+	b := &Attempt{State: State{Root: dir, Slug: "fixture", Config: &project.Config{}, Baseline: []string{".kogen/project.yaml"}}, intent: intent, repo: r}
+	return b, all
+}
+
+func openingIndex(t *testing.T, dynamic string) string {
+	t.Helper()
+	i := strings.Index(dynamic, "# Files\n")
+	if i < 0 {
+		t.Fatalf("no \"# Files\" section in the dynamic evidence:\n%.2000s", dynamic)
+	}
+	return dynamic[i:]
+}
+
+// openingListed is the sorted lines of the index's "## Listed paths" section.
+func openingListed(index string) []string {
+	i := strings.Index(index, "## Listed paths\n")
+	if i < 0 {
+		return nil
+	}
+	rest := index[i+len("## Listed paths\n"):]
+	if j := strings.Index(rest, "\n## "); j >= 0 {
+		rest = rest[:j]
+	}
+	var out []string
+	for _, l := range strings.Split(rest, "\n") {
+		if strings.TrimSpace(l) != "" {
+			out = append(out, l)
+		}
+	}
+	sort.Strings(out)
+	return out
+}
+
+func openingMeta(t *testing.T, index, key string) int {
+	t.Helper()
+	for _, l := range strings.Split(index, "\n") {
+		if v, ok := strings.CutPrefix(l, key+": "); ok {
+			n, err := strconv.Atoi(strings.TrimSpace(v))
+			if err != nil {
+				t.Fatalf("metadata line %q is not a number", l)
+			}
+			return n
+		}
+	}
+	t.Fatalf("no %q metadata line in the file index:\n%.2000s", key, index)
+	return 0
+}
+
+func openingResult(t *testing.T, name string) {
+	t.Helper()
+	if p := os.Getenv("OPENING_BRIEF_RESULT_DIR"); p != "" {
+		if err := os.WriteFile(filepath.Join(p, name), []byte("ok\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+func TestOpeningBriefListsOnlyTheNamedDirectory(t *testing.T) {
+	b, all := newOpeningFixture(t, "The change is in the directory `build`.")
+	brief, err := b.brief()
+	if err != nil {
+		t.Fatal(err)
+	}
+	index := openingIndex(t, brief.Dynamic)
+	// The listed paths are exactly the files under build: no README.md, src, docs, .kogen or features file.
+	want := []string{"build/a.go", "build/sub/b.go"}
+	if got := openingListed(index); !slices.Equal(got, want) {
+		t.Fatalf("listed paths %q, want exactly %q (every file under build and no file outside it)\n%s", got, want, index)
+	}
+	if !strings.Contains(index, "still exist") {
+		t.Fatalf("the index does not say that the other paths still exist:\n%s", index)
+	}
+	total, listed, omitted := openingMeta(t, index, "total paths"), openingMeta(t, index, "listed paths"), openingMeta(t, index, "omitted paths")
+	if total != len(all) || listed != len(want) || omitted != total-listed {
+		t.Fatalf("total %d listed %d omitted %d, want total %d listed %d omitted %d", total, listed, omitted, len(all), len(want), len(all)-len(want))
+	}
+	openingResult(t, "directory")
+}
+
+func TestOpeningBriefPointsAtTheReadme(t *testing.T) {
+	b, _ := newOpeningFixture(t, "The change is in the directory `build`.")
+	brief, err := b.brief()
+	if err != nil {
+		t.Fatal(err)
+	}
+	whole := brief.Stable + "\n" + brief.Dynamic
+	if strings.Contains(whole, "OPENING-README-SENTENCE-7731") {
+		t.Fatalf("the opening brief contains the README text")
+	}
+	if !strings.Contains(whole, "README.md") {
+		t.Fatalf("the opening brief does not name README.md")
+	}
+	for _, kept := range []string{"# Intent: Fixture", "# Testing rules (docs/testing-rules.md)", "# Configured commands", "# Protected paths"} {
+		if !strings.Contains(brief.Stable, kept) {
+			t.Fatalf("the stable brief lost %q", kept)
+		}
+	}
+	openingResult(t, "readme")
+}
+
+func TestOpeningBriefListsTheNamedFile(t *testing.T) {
+	b, _ := newOpeningFixture(t, "The change is in the file `docs/notes.md`.")
+	brief, err := b.brief()
+	if err != nil {
+		t.Fatal(err)
+	}
+	index := openingIndex(t, brief.Dynamic)
+	got := openingListed(index)
+	if !slices.Contains(got, "docs/notes.md") {
+		t.Fatalf("the named file docs/notes.md is not in the index %q\n%s", got, index)
+	}
+	for _, other := range []string{"src/main.go", "build/a.go", "README.md", "features/steps/s.js"} {
+		if slices.Contains(got, other) {
+			t.Fatalf("the unnamed file %s is in the index %q", other, got)
+		}
+	}
+	openingResult(t, "file")
+}
