@@ -1,0 +1,110 @@
+package build
+
+import (
+	"context"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"github.com/KogenAI/kogen-verification/verify"
+)
+
+// unchangedReviewSkipLines are the run log lines that say verification after the review was
+// skipped because the tree was unchanged.
+func unchangedReviewSkipLines(t *testing.T, e *env, id string) []string {
+	t.Helper()
+	raw := e.read(filepath.Join(".kogen/local/runs", id, "log.jsonl"))
+	var out []string
+	for _, line := range strings.Split(strings.TrimSpace(raw), "\n") {
+		low := strings.ToLower(line)
+		if strings.Contains(low, "verification") && strings.Contains(low, "review") &&
+			strings.Contains(low, "skipped") && strings.Contains(low, "unchanged") {
+			out = append(out, line)
+		}
+	}
+	return out
+}
+
+func eventIndex(events []map[string]any, name string, nth int) int {
+	for i, ev := range events {
+		if ev["event"] == name {
+			if nth == 0 {
+				return i
+			}
+			nth--
+		}
+	}
+	return -1
+}
+
+// TestVerificationAfterUnchangedReview runs whole Builds whose first review approval is not bound
+// to the verified tree, so the Build must verify (or not) again before the commit.
+func TestVerificationAfterUnchangedReview(t *testing.T) {
+	for _, kind := range []string{"unchanged", "changed"} {
+		t.Run(kind, func(t *testing.T) {
+			e := newEnv(t)
+			e.prov.then(landScript(e.prov)...)
+			start := e.head()
+			calls := 0
+			rev := &scriptedReviewer{review: func(ctx context.Context, b *Attempt, pass verify.Pass) (Approved, error) {
+				calls++
+				if calls > 1 {
+					return approve(b, pass), nil
+				}
+				tree := ""
+				if kind == "changed" {
+					writeFile(t, filepath.Join(b.Root, "app.txt"), "reviewer repair\n", 0o644)
+					tree = pass.Tree
+				}
+				b.Review++
+				rec := ReviewRecord{N: b.Review, Verdict: "approve", Tree: tree, Findings: []map[string]any{}}
+				b.LastReview = &rec
+				return Approved{Pass: pass, Review: rec}, nil
+			}}
+			a := e.build(func(in *Input) { in.Reviewer = rev })
+			id := e.onlyRun()
+			events := e.events(id)
+			passes := eventsNamed(events, "pass")
+			commit := eventIndex(events, "commit", 0)
+
+			if kind == "unchanged" {
+				t.Run("no_pass_after_review", func(t *testing.T) {
+					if len(passes) != 1 || len(rev.passes) == 0 || rev.passes[0].N != 1 {
+						t.Fatalf("verification passes recorded = %d (reviewed passes %d), want exactly 1 before the review\n%s", len(passes), len(rev.passes), a.shown())
+					}
+				})
+				t.Run("commits_reviewed_tree", func(t *testing.T) {
+					if a.exit != 0 || a.err != nil || e.commitsSince(start) != "1" || commit < 0 {
+						t.Fatalf("exit %d err %v commits %s commit event %d\n%s", a.exit, a.err, e.commitsSince(start), commit, a.shown())
+					}
+					if got := e.gitOut("rev-parse", "HEAD^{tree}"); len(rev.passes) == 0 || got != rev.passes[0].Tree {
+						t.Fatalf("committed tree %s, want the reviewed tree of pass 1", got)
+					}
+				})
+				t.Run("log_line", func(t *testing.T) {
+					if n := len(unchangedReviewSkipLines(t, e, id)); n == 0 {
+						t.Fatalf("the run log has no line saying verification after review was skipped because the tree was unchanged")
+					}
+				})
+				return
+			}
+			t.Run("pass_runs_before_commit", func(t *testing.T) {
+				second := eventIndex(events, "pass", 1)
+				if len(passes) != 2 || second < 0 || commit < 0 || second > commit || passes[1]["green"] != true {
+					t.Fatalf("verification passes recorded = %d; want a green second pass before the commit event (pass %d, commit %d)\n%s", len(passes), second, commit, a.shown())
+				}
+				if a.exit != 0 || a.err != nil || e.commitsSince(start) != "1" || len(rev.passes) < 2 {
+					t.Fatalf("exit %d err %v commits %s reviewed passes %d\n%s", a.exit, a.err, e.commitsSince(start), len(rev.passes), a.shown())
+				}
+				if got := e.gitOut("rev-parse", "HEAD^{tree}"); got != rev.passes[1].Tree || got == rev.passes[0].Tree {
+					t.Fatalf("committed tree %s, want the tree of pass 2 %s, not pass 1 %s", got, rev.passes[1].Tree, rev.passes[0].Tree)
+				}
+			})
+			t.Run("no_log_line", func(t *testing.T) {
+				if lines := unchangedReviewSkipLines(t, e, id); len(lines) != 0 {
+					t.Fatalf("a Build whose review changed a file logged a skip line: %v", lines)
+				}
+			})
+		})
+	}
+}

@@ -20,7 +20,8 @@ var _ route.Steps[verify.Pass, Approved] = steps{}
 
 // Verify is the whole-Intent pass. A builder pass (after a builder round) is also checked for a
 // repeated host or base failure; a pass that only restarts verification after a drifted review
-// is not. A red pass goes back to the builder as its feedback, with the unmoved-failing-set notice when it applies.
+// is not. That restart does not run at all when the candidate tree is still the tree of the last green,
+// clean pass: it returns that pass and logs verify_skipped. A red pass goes back to the builder as its feedback, with the unmoved-failing-set notice when it applies.
 // After a builder round, the affected commands of the checks (project.Check.Affected) run first when the Build
 // has no declared stages: a red affected pass is that feedback and the whole gate does not run; a green one is
 // followed by the whole gate, which stays mandatory before review and commit.
@@ -33,6 +34,17 @@ func (s steps) Verify(ctx context.Context, builderPass bool) (verify.Pass, bool,
 		}
 		if red {
 			return pass, false, feedback, nil
+		}
+	}
+	if !builderPass {
+		if last, ok, err := b.unchangedSinceGreenPass(); err != nil {
+			return verify.Pass{}, false, "", err
+		} else if ok {
+			b.Run.Event(map[string]any{
+				"event": "verify_skipped", "pass": last.N, "tree": last.Tree,
+				"message": "verification after review skipped: the candidate tree is unchanged since the last green verification pass",
+			})
+			return last, true, "", nil
 		}
 	}
 	pass, err := b.Verify(ctx)
@@ -59,6 +71,23 @@ func (s steps) Verify(ctx context.Context, builderPass bool) (verify.Pass, bool,
 		return pass, false, withNotice(editedNotice, b.PassFeedback(pass, "finish")), nil
 	}
 	return pass, true, "", nil
+}
+
+// unchangedSinceGreenPass returns the remembered last pass when it is green, clean and has a tree
+// and the candidate tree (read as the commit reads it) is that tree.
+func (b *Attempt) unchangedSinceGreenPass() (verify.Pass, bool, error) {
+	last := b.LastPass
+	if last == nil || !last.Green || !last.Clean || last.Tree == "" {
+		return verify.Pass{}, false, nil
+	}
+	tree, err := snapshotTree(b.repo, b.Start, b.Excluded)
+	if err != nil {
+		return verify.Pass{}, false, err
+	}
+	if tree != last.Tree {
+		return verify.Pass{}, false, nil
+	}
+	return *last, true, nil
 }
 
 // Review is a fresh review of a green pass, with the Build's handling of a review that ends
