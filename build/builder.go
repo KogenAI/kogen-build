@@ -29,7 +29,7 @@ func (b *Attempt) openingMessage() ([]any, error) {
 }
 
 // brief is the task of the builder (LOOP-2), whichever executor does the work: the Intent,
-// its acceptance feature and model, the project's README pointer and testing rules, the configured
+// its acceptance feature and model, the project's README and testing rules, the configured
 // commands, how to change existing code and tests, the protected paths (the stable authority)
 // and the file list (the dynamic evidence behind it).
 func (b *Attempt) brief() (executor.Brief, error) {
@@ -42,8 +42,8 @@ func (b *Attempt) brief() (executor.Brief, error) {
 		return executor.Brief{}, err
 	}
 	readme := "(no README.md)"
-	if _, err := readFile(b.Root, "README.md"); err == nil {
-		readme = "The project's README is the file README.md in the repository root. Read it with the read tool (read_file) when you need the project's purpose, conventions and commands; its text is not repeated here."
+	if t, err := readFile(b.Root, "README.md"); err == nil {
+		readme = string(t)
 	}
 	var checks []string
 	for _, c := range b.Config.Checks {
