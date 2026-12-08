@@ -1,0 +1,173 @@
+package build
+
+import (
+	"encoding/json"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+)
+
+// The native builder's conversation is trimmed when a request reaches half of today's
+// 524288-byte input ceiling. These fixtures run a real native Build against the scripted
+// provider; a shell output of this command reaches the model as about 12 KB.
+const (
+	earlierHalf     = 524288 / 2
+	earlierSlack    = 16384
+	earlierBigShell = "head -c 20000 /dev/zero | tr '\\0' x"
+	earlierSmall    = "head -c 2000 /dev/zero | tr '\\0' x"
+)
+
+func earlierResult(t *testing.T, name string) {
+	t.Helper()
+	if p := os.Getenv("EARLIER_RESET_RESULT_DIR"); p != "" {
+		if err := os.WriteFile(filepath.Join(p, name), []byte("ok\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+// earlierResets are the build conversation's window_reset events as (before, after) bytes.
+func earlierResets(t *testing.T, e *env, id string) [][2]int {
+	t.Helper()
+	var out [][2]int
+	for _, ev := range eventsNamed(e.events(id), "window_reset") {
+		if ev["owner"] != "build" {
+			continue
+		}
+		before, _ := ev["input_tokens_before"].(float64)
+		after, _ := ev["input_tokens_after"].(float64)
+		out = append(out, [2]int{int(before), int(after)})
+	}
+	return out
+}
+
+func earlierCheckResets(t *testing.T, resets [][2]int) {
+	t.Helper()
+	if len(resets) == 0 {
+		t.Fatalf("the build conversation was never trimmed although its requests passed %d bytes", earlierHalf)
+	}
+	for i, r := range resets {
+		if r[0] <= earlierHalf || r[0] > earlierHalf+earlierSlack {
+			t.Fatalf("reset %d trimmed a request of %d bytes, want it trimmed when it first passed %d (at most %d)", i+1, r[0], earlierHalf, earlierHalf+earlierSlack)
+		}
+		if r[1] >= r[0] {
+			t.Fatalf("reset %d: the request after the trim is %d bytes, not smaller than the %d before", i+1, r[1], r[0])
+		}
+	}
+}
+
+func TestEarlierResetTrimsAtHalfTheOldThreshold(t *testing.T) {
+	t.Parallel()
+	e := newEnv(t)
+	f := e.prov
+	for i := 0; i < 30; i++ {
+		f.then(f.calls("shell", map[string]any{"command": earlierBigShell}))
+	}
+	f.then(f.calls("write_file", map[string]any{"path": "app.txt", "content": "candidate\n"}, "finish", map[string]any{"summary": "done"}))
+	a := e.build()
+	if a.exit != 0 {
+		t.Fatalf("exit %d\n%s\n%s", a.exit, a.shown(), a.errs)
+	}
+	earlierCheckResets(t, earlierResets(t, e, e.onlyRun()))
+	// The request sent right after the trim is smaller than the request sent before it.
+	raws := f.rawRequests()
+	found := false
+	for i, raw := range raws {
+		if i > 0 && strings.Contains(string(raw), "Local working-window reset") && !strings.Contains(string(raws[i-1]), "Local working-window reset") {
+			found = true
+			if len(raw) >= len(raws[i-1]) {
+				t.Fatalf("request %d after the trim is %d bytes, not smaller than request %d of %d bytes", i+1, len(raw), i, len(raws[i-1]))
+			}
+			if len(raws[i-1]) > earlierHalf+earlierSlack {
+				t.Fatalf("request %d before the trim already had %d bytes", i, len(raws[i-1]))
+			}
+		}
+	}
+	if !found {
+		t.Fatal("no request carried a trim after one without it")
+	}
+	earlierResult(t, "half")
+}
+
+func TestRequestAfterTheTrimKeepsIntentFeedbackAndWrittenFiles(t *testing.T) {
+	t.Parallel()
+	e := newEnv(t)
+	f := e.prov
+	f.then(f.calls(
+		"write_file", map[string]any{"path": "written-before-trim.txt", "content": "kept\n"},
+		"write_file", map[string]any{"path": "app.txt", "content": "red\n"},
+		"finish", map[string]any{"summary": "first"}))
+	for i := 0; i < 30; i++ {
+		f.then(f.calls("shell", map[string]any{"command": earlierBigShell}))
+	}
+	f.then(f.calls("write_file", map[string]any{"path": "app.txt", "content": "green\n"}, "finish", map[string]any{"summary": "second"}))
+	a := e.build()
+	if a.exit != 0 {
+		t.Fatalf("exit %d\n%s\n%s", a.exit, a.shown(), a.errs)
+	}
+	raws := f.rawRequests()
+	trimmed := -1
+	for i, raw := range raws {
+		if strings.Contains(string(raw), "Local working-window reset") {
+			trimmed = i
+			break
+		}
+	}
+	if trimmed < 0 {
+		t.Fatalf("none of the %d requests carried a trim", len(raws))
+	}
+	// Before the trim the conversation carried the feedback itself; the control for the search.
+	if !strings.Contains(string(raws[trimmed-1]), "Verification pass 1 is not green.") {
+		t.Fatalf("the request before the trim lacks the feedback, so the search proves nothing")
+	}
+	feature, err := os.ReadFile(filepath.Join(e.root, ".kogen/intents/fixture/acceptance.feature"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(feature), "Feature: Integration fixture") {
+		t.Fatalf("unexpected fixture feature %q", feature)
+	}
+	var req map[string]any
+	if err := json.Unmarshal(raws[trimmed], &req); err != nil {
+		t.Fatal(err)
+	}
+	var text strings.Builder
+	for _, it := range req["input"].([]any) {
+		raw, _ := json.Marshal(it)
+		text.Write(raw)
+	}
+	body := text.String()
+	for _, want := range []struct{ what, part string }{
+		{"the Intent", "Preserve the fixture"},
+		{"the acceptance feature", "Feature: Integration fixture"},
+		{"the latest verification feedback", "Verification pass 1 is not green."},
+		{"the failing acceptance check of that feedback", "failed, exit status 1"},
+		{"a file the builder wrote", "written-before-trim.txt"},
+	} {
+		if !strings.Contains(body, want.part) {
+			t.Fatalf("request %d, the first after the trim, lacks %s (%q)", trimmed+1, want.what, want.part)
+		}
+	}
+	earlierResult(t, "kept")
+}
+
+func TestALongBuildIsNotStoppedByATurnLimit(t *testing.T) {
+	t.Parallel()
+	e := newEnv(t)
+	f := e.prov
+	const turns = 250
+	for i := 0; i < turns; i++ {
+		f.then(f.calls("shell", map[string]any{"command": earlierSmall}))
+	}
+	f.then(f.calls("write_file", map[string]any{"path": "app.txt", "content": "candidate\n"}, "finish", map[string]any{"summary": "done"}))
+	a := e.build()
+	if a.exit != 0 {
+		t.Fatalf("exit %d after %d of %d requests\n%s\n%s", a.exit, f.count(), turns+1, a.shown(), a.errs)
+	}
+	if f.count() != turns+1 {
+		t.Fatalf("%d requests, want %d", f.count(), turns+1)
+	}
+	earlierCheckResets(t, earlierResets(t, e, e.onlyRun()))
+	earlierResult(t, "long")
+}

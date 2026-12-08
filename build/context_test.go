@@ -241,7 +241,7 @@ func windowAttempt(t *testing.T) (*Attempt, *env, string) {
 	}
 	b := &Attempt{
 		State: State{
-			Root: e.root, Start: start, Excluded: []string{}, Run: run, Phase: "building", Repairs: 1,
+			Root: e.root, Start: start, Excluded: []string{}, Run: run, Phase: "building", Repairs: 1, Config: &project.Config{},
 			Continuation: Continuation{Stage: StageReview}, WorkingContext: map[string]*OwnerContext{},
 			LastPass:      &verify.Pass{Green: true, Tree: tree, Clean: true},
 			LastReview:    &ReviewRecord{Findings: []map[string]any{{"severity": "blocking", "message": "unresolved blocker"}}},
@@ -610,5 +610,23 @@ func TestShortenTieBreakTakesTheLaterOutputOfEqualSizeFirst(t *testing.T) {
 	first, second := outs[0].(map[string]any)["output"].(string), outs[1].(map[string]any)["output"].(string)
 	if len(first) != 6000 || len(second) >= 6000 {
 		t.Fatalf("outputs of %d and %d bytes: equal sizes must shorten the later one first", len(first), len(second))
+	}
+}
+
+func TestBuilderResetCarriesGreenVerificationFeedback(t *testing.T) {
+	b, _, tree := windowAttempt(t)
+	b.LastPass = &verify.Pass{N: 1, Tree: tree, Green: true}
+	input := []any{map[string]any{"role": "user", "content": "intent"}, map[string]any{"type": "function_call", "call_id": "old", "name": "shell", "arguments": "{}"}, map[string]any{"type": "function_call_output", "call_id": "old", "output": strings.Repeat("x", 270000)}, map[string]any{"type": "function_call", "call_id": "new", "name": "shell", "arguments": "{}"}, map[string]any{"type": "function_call_output", "call_id": "new", "output": "latest"}}
+	got, err := b.prepareContext("build", project.Role{Model: "fixture", Effort: "high"}, "policy", input, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var reset map[string]any
+	content := got[1].(map[string]any)["content"].(string)
+	if err := json.Unmarshal([]byte(strings.TrimPrefix(content, "Local working-window reset\n")), &reset); err != nil {
+		t.Fatal(err)
+	}
+	if reset["verification_feedback"] != tools.Cut(b.PassFeedback(*b.LastPass, "finish")) {
+		t.Fatalf("missing green feedback: %v", reset)
 	}
 }

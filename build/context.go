@@ -206,7 +206,7 @@ func (b *Attempt) cacheID(owner string) string {
 }
 
 // prepareContext keeps the request within the input budget (the private local working
-// windows). Over budget, the earlier exchanges are archived (0600, hashed) and replaced by
+// windows). Over budget (the builder's: over half of it), the earlier exchanges are archived (0600, hashed) and replaced by
 // a reset message; the mandatory opening messages and the newest exchange stay. It returns
 // the input to send.
 func (b *Attempt) prepareContext(owner string, role project.Role, instructions string, input, tools []any) ([]any, error) {
@@ -243,7 +243,11 @@ func (b *Attempt) prepareContext(owner string, role project.Role, instructions s
 	if err != nil {
 		return nil, err
 	}
-	if measured.Fits {
+	// The builder's conversation is trimmed at half of the input ceiling; the review's only at
+	// the whole ceiling. A trim below the whole ceiling (early) is skipped when it cannot give
+	// a smaller request that fits, because the untrimmed request still fits.
+	early := owner == "build" && measured.Fits && measured.RenderedBytes > measured.InputBudgetBytes/2
+	if measured.Fits && !early {
 		b.WorkingContext[owner] = state
 		return input, nil
 	}
@@ -259,6 +263,11 @@ func (b *Attempt) prepareContext(owner string, role project.Role, instructions s
 	if err != nil {
 		return nil, err
 	}
+	changed, err := b.repo.Changed(b.Start, tree)
+	if err != nil {
+		return nil, err
+	}
+	changed = core.NonNil(changed)
 	status := "green"
 	var passTree any
 	failing, notRun := []string{}, []string{}
@@ -337,6 +346,14 @@ func (b *Attempt) prepareContext(owner string, role project.Role, instructions s
 			"frozen_material":       "Initial check evidence is historical. Only native results for the current candidate authorize eligibility.",
 			"observation_authority": "Model observations are not approvals or proof; only native exact-candidate gates authorize completion.",
 		}
+		if owner == "build" {
+			// The builder's window keeps what the next turn needs: the latest verification
+			// feedback and the paths the candidate changed since the Build's start.
+			if pass := b.LastPass; pass != nil {
+				reset["verification_feedback"] = agent.Cut(b.PassFeedback(*pass, "finish"))
+			}
+			reset["changed_paths"] = changed
+		}
 		if delivery != nil {
 			// A reviewer that cannot tell what it already received rebuilds it in every window.
 			reset["review_delivery"] = delivery
@@ -377,7 +394,7 @@ func (b *Attempt) prepareContext(owner string, role project.Role, instructions s
 	if window, next, err = construct(input, input, nil); err != nil {
 		return nil, err
 	}
-	if owner == "build" && !next.Fits {
+	if owner == "build" && !early && !next.Fits {
 		original := state.Mandatory
 		fitted, fitErr := b.fitInventory(original, func(candidate []any) (bool, error) {
 			state.Mandatory = candidate
@@ -477,6 +494,9 @@ func (b *Attempt) prepareContext(owner string, role project.Role, instructions s
 		return map[string]any{"before_bytes": measured.RenderedBytes, "after_bytes": next.RenderedBytes,
 			"summary_bytes": len(summary), "mandatory_bytes_by_kind": kinds(window.mandatory),
 			"optional_bytes_by_kind": kinds(window.reduced[len(window.mandatory):])}
+	}
+	if refused() && early {
+		return input, nil
 	}
 	if refused() {
 		if owner == "build" {
