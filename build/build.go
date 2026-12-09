@@ -824,6 +824,13 @@ func (b *Attempt) Verify(ctx context.Context) (verify.Pass, error) {
 	if err := b.promoteModel(); err != nil {
 		return verify.Pass{}, err
 	}
+	tree, err := snapshotTree(b.repo, b.Start, b.Excluded)
+	if err != nil {
+		return verify.Pass{}, err
+	}
+	if err := b.historyIntact(tree); err != nil {
+		return verify.Pass{}, err
+	}
 	models, err := maintainedModels(b.Root)
 	if err != nil {
 		return verify.Pass{}, err

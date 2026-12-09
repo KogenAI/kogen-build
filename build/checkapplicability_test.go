@@ -332,7 +332,12 @@ func TestCheckApplicabilityPolicyCustody(t *testing.T) {
 			t.Fatal("a broken base comparison passed")
 		}
 		eq(t, "no check executed", f.executions(t), []string{})
-		eq(t, "no plan recorded", len(f.plans(t, a.Run)), 0)
+		// The candidate snapshot can refuse the invalid base before a log is created.
+		if _, err := os.Stat(a.Run.LogPath); err == nil {
+			eq(t, "no plan recorded", len(f.plans(t, a.Run)), 0)
+		} else if !os.IsNotExist(err) {
+			t.Fatal(err)
+		}
 	})
 	t.Run("a file without the exact opt-in is inert", func(t *testing.T) {
 		t.Parallel()
