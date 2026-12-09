@@ -1,0 +1,96 @@
+package build
+
+import (
+	"encoding/json"
+	"os"
+	"path/filepath"
+	"testing"
+
+	"github.com/KogenAI/kogen-coordinator/project"
+)
+
+// The fixture of the acceptance feature builder-brief-warns-historical-files: it runs one scripted
+// native Build of the Intent alpha against the scripted provider and writes the text blocks of the first
+// builder request, and the shared test support notice of the brief, into the folder named by
+// HISTORY_NOTICE_RESULT_DIR. The step file judges the files. No real model is called.
+
+// historyNoticeBlocks is every text block of a native request, in order, one entry for each message
+// or content block, so the stable and the dynamic part of the brief stay apart.
+func historyNoticeBlocks(req map[string]any) []string {
+	var blocks []string
+	for _, it := range requestInput(req) {
+		m, _ := it.(map[string]any)
+		switch c := m["content"].(type) {
+		case string:
+			blocks = append(blocks, c)
+		case []any:
+			for _, b := range c {
+				if bm, ok := b.(map[string]any); ok {
+					if s, ok := bm["text"].(string); ok {
+						blocks = append(blocks, s)
+					}
+				}
+			}
+		}
+	}
+	return blocks
+}
+
+func TestAcceptanceHistoryNoticeBrief(t *testing.T) {
+	dir := os.Getenv("HISTORY_NOTICE_RESULT_DIR")
+	if dir == "" {
+		t.Fatal("HISTORY_NOTICE_RESULT_DIR is not set")
+	}
+	// The shared acceptance script answers with the report of the test environment's own Intent, so
+	// the Intent alpha gets an acceptance script that answers with a green report of its feature.
+	feature := ".kogen/intents/alpha/acceptance.feature"
+	report, err := reportText(feature, testFeature, "PASSED")
+	if err != nil {
+		t.Fatal(err)
+	}
+	aux := t.TempDir()
+	if err := os.WriteFile(filepath.Join(aux, "green.ndjson"), []byte(report), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	script := filepath.Join(aux, "accept.sh")
+	if err := os.WriteFile(script, []byte("#!/bin/sh\ncp '"+filepath.Join(aux, "green.ndjson")+"' \"$KOGEN_ACCEPTANCE_REPORT\"\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	e := newEnv(t, func(c *project.Config) { c.Acceptance.Run = script })
+	e.write(".kogen/intents/alpha/intent.md", "# Preserve alpha\n\nSlug: alpha\nModel: not applicable — no model for this fixture\n\nAcceptance:\n- "+feature+"\n- "+stepsFile+"\n\n## Tests\n- alpha stays as it is: the acceptance scenario (existing)\n\n## Source comparison\n- addressed: preserve app.txt fixture behavior; source request; contract Tests and acceptance.feature.\n\n## Feasibility\n- none\n")
+	e.write(feature, testFeature)
+	cfg, err := project.LoadConfig(e.root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	baseline, err := project.Baseline(e.root, "alpha", cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := project.WriteApproval(e.root, project.Approval{
+		Slug: "alpha", SHA256: project.Hash(e.root, baseline), Base: e.head(), Approver: "Kogen Integration <kogen-integration@example.invalid>",
+		ApprovedAt: "2026-10-22T00:00:00Z",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	f := e.prov
+	f.then(f.calls("write_file", map[string]any{"path": "app.txt", "content": "candidate\n"}, "finish", map[string]any{"summary": "done"}))
+	a := e.build(func(in *Input) { in.Slug = "alpha" })
+	if a.exit != 0 || a.err != nil {
+		t.Fatalf("exit %d err %v\n%s\n%s", a.exit, a.err, a.out, a.errs)
+	}
+	reqs := f.requests()
+	if len(reqs) == 0 {
+		t.Fatal("the scripted provider received no request")
+	}
+	blocks, err := json.Marshal(historyNoticeBlocks(reqs[0]))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "blocks.json"), blocks, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "shared-notice.txt"), []byte(sharedSupportNotice), 0o644); err != nil {
+		t.Fatal(err)
+	}
+}
