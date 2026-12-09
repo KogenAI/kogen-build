@@ -44,8 +44,9 @@ func shadowReceipts(t *testing.T, e *env) []reuseReceipt {
 	return r
 }
 
-// The baseline of two checks takes one Verification snapshot, not one per check, and every
-// check of it still runs.
+// The baseline of three checks takes at most two Verification snapshots (the whole start tree
+// and the start tree without the Build's own Intent paths), not one per check, and every check
+// of it still runs.
 func TestReuseShadowTakesOneSnapshotPerBaseline(t *testing.T) {
 	calls := 0
 	old := newReuseSnapshot
@@ -55,18 +56,21 @@ func TestReuseShadowTakesOneSnapshotPerBaseline(t *testing.T) {
 	}
 	t.Cleanup(func() { newReuseSnapshot = old })
 
-	e, log := shadowChecks(t)
+	e, log := reuseEnv(t,
+		project.Check{Name: "a", Run: `echo a >> "$KBO_LOG"`},
+		project.Check{Name: "b", Run: `echo b >> "$KBO_LOG"`},
+		project.Check{Name: "c", Run: `echo c >> "$KBO_LOG"`})
 	e.prov.then(e.prov.calls("finish", map[string]any{"summary": "done"}))
 	e.build()
 	id := e.onlyRun()
-	if calls != 1 {
-		t.Fatalf("Verification snapshots computed = %d, want 1 for a baseline of two checks", calls)
+	if calls < 1 || calls > 2 {
+		t.Fatalf("Verification snapshots computed = %d, want at most one per distinct tree (2) for a baseline of three checks", calls)
 	}
-	if got := len(reuseShadowEventsOf(e, id, "reuse_shadow")); got != 2 {
+	if got := len(reuseShadowEventsOf(e, id, "reuse_shadow")); got != 3 {
 		t.Fatalf("reuse_shadow events = %d, want one per check", got)
 	}
-	if got := executionsOf(t, log); len(got) < 2 || got[0] != "a" || got[1] != "b" {
-		t.Fatalf("the baseline ran %v, want both checks in order", got)
+	if got := executionsOf(t, log); len(got) < 3 || got[0] != "a" || got[1] != "b" || got[2] != "c" {
+		t.Fatalf("the baseline ran %v, want all checks in order", got)
 	}
 }
 
@@ -152,10 +156,10 @@ func TestReuseShadowReceiptsAndEvent(t *testing.T) {
 func TestReuseShadowDisagreementIsPrinted(t *testing.T) {
 	e, _ := reuseEnv(t, project.Check{Name: "a", Run: `test "$KOGEN_ATTEMPT_ID" != second`})
 	e.extraEnv = append(e.extraEnv, "KOGEN_BASELINE_REUSE=off", "KOGEN_ATTEMPT_ID=first")
-	e.prov.then(e.prov.calls("finish", map[string]any{"summary": "done"}), refused())
+	e.prov.then(refused())
 	e.build()
 	e.extraEnv[len(e.extraEnv)-1] = "KOGEN_ATTEMPT_ID=second"
-	e.prov.then(e.prov.calls("finish", map[string]any{"summary": "done"}), refused())
+	e.prov.then(refused())
 	e.approve()
 	a := e.build()
 	var second string
@@ -253,5 +257,37 @@ func TestReadReuseReceiptsRejectsIncompleteRecords(t *testing.T) {
 	got, err := readReuseReceipts(path)
 	if err != nil || len(got) != 1 || got[0].Status != 0 || got[0].WallMS != 0 {
 		t.Fatalf("receipts = %+v, error = %v", got, err)
+	}
+}
+
+// A host-ledger lookup and the receipt probe share the snapshot of the same tree.
+func TestBaselineHostAndReceiptShareSnapshot(t *testing.T) {
+	counts := map[string]int{}
+	old := newReuseSnapshot
+	newReuseSnapshot = func(s *sys.Session, tools verify.Tools, tree, dir string) verify.ReuseSnapshot {
+		counts[tree]++
+		return old(s, tools, tree, dir)
+	}
+	t.Cleanup(func() { newReuseSnapshot = old })
+	e, _ := reuseEnv(t, project.Check{Name: "unit", Run: `echo unit >> "$KBO_LOG"`})
+	e.prov.then(e.prov.calls("finish", map[string]any{"summary": "done"}))
+	if a := e.build(); a.exit != 0 {
+		t.Fatalf("first build: %s", a.shown())
+	}
+	approveSecond(t, e)
+	// Force the host ledger path rather than the pass receipt path.
+	if err := os.Remove(filepath.Join(e.root, ".git", reuseReceiptFile)); err != nil {
+		t.Fatal(err)
+	}
+	clear(counts)
+	e.prov.then(refused())
+	e.build(func(in *Input) { in.Slug = "second" })
+	for tree, n := range counts {
+		if n > 1 {
+			t.Fatalf("tree %s was snapshotted %d times", tree, n)
+		}
+	}
+	if len(counts) != 2 {
+		t.Fatalf("snapshots by tree = %v, want both trees", counts)
 	}
 }

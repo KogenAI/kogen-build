@@ -10,6 +10,7 @@ import (
 	"strings"
 
 	"github.com/KogenAI/kogen-coordinator/project"
+	"github.com/KogenAI/kogen-verification/verify"
 )
 
 // The host ledger: a passed check outlives its Build. Each green record is one small file under
@@ -119,7 +120,7 @@ func (b *Attempt) readsOwnIntent(c project.Check) bool {
 // that tree. The Verification key hashes the tree too, so its snapshot is made once, for the tree
 // without those files, when a record on that tree exists. A check that may read them
 // (readsOwnIntent) finds nothing.
-func (b *Attempt) hostBaseFinder(tree string) func(c project.Check, environment string) (checkResult, bool) {
+func (b *Attempt) hostBaseFinder(tree string, snapshot func(string) verify.ReuseSnapshot) func(c project.Check, environment string) (checkResult, bool) {
 	none := func(project.Check, string) (checkResult, bool) { return checkResult{}, false }
 	if b.s.Getenv("KOGEN_BASELINE_REUSE") == "off" {
 		return none
@@ -139,7 +140,7 @@ func (b *Attempt) hostBaseFinder(tree string) func(c project.Check, environment 
 			return checkResult{}, false
 		}
 		if key == nil {
-			key = newReuseSnapshot(b.s, b.deps.Tools, base, b.Root).Key
+			key = snapshot(base).Key
 		}
 		return b.hostLedgerFind(c, base, environment, key(c.Run))
 	}

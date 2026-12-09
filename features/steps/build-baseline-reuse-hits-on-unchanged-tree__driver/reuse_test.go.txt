@@ -1,0 +1,64 @@
+package build
+
+import (
+	"path/filepath"
+	"testing"
+
+	"github.com/KogenAI/kogen-coordinator/project"
+)
+
+// A later Build brings its own Intent: the same tree, checks and settings, an acceptance feature
+// that differs from the earlier Build's.
+func nextIntent(e *env, n string) {
+	e.write(project.FeaturePath(testSlug), testFeature+"# Intent "+n+"\n")
+}
+
+func TestBaselineReuseUnchangedTree(t *testing.T) {
+	t.Run("same", func(t *testing.T) {
+		e, _ := receiptAcceptanceFixture(t, receiptAcceptanceCommand)
+		first := receiptAcceptanceBuild(t, e, false)
+		receiptAcceptanceRan(t, e.events(first), receiptAcceptanceCommand, 0)
+		before, receipts := receiptAcceptanceStore(t, e)
+		if len(receipts) != 1 || *receipts[0].Status != 0 {
+			t.Fatalf("first Build receipts = %+v", receipts)
+		}
+		nextIntent(e, "second")
+		second := receiptAcceptanceBuild(t, e, false)
+		receiptAcceptanceMarker(t, e, 1)
+		receiptAcceptanceHit(t, e, second, receipts[0])
+		after, _ := receiptAcceptanceStore(t, e)
+		if string(before) != string(after) {
+			t.Fatal("reused check changed the receipt file")
+		}
+	})
+	t.Run("changed", func(t *testing.T) {
+		e, _ := receiptAcceptanceFixture(t, receiptAcceptanceCommand)
+		receiptAcceptanceBuild(t, e, false)
+		_, receipts := receiptAcceptanceStore(t, e)
+		nextIntent(e, "second")
+		second := receiptAcceptanceBuild(t, e, false)
+		receiptAcceptanceMarker(t, e, 1)
+		receiptAcceptanceHit(t, e, second, receipts[0])
+		e.write("app.txt", "changed source\n")
+		e.run("git", "add", "app.txt")
+		e.run("git", "commit", "-qm", "change a tracked file")
+		nextIntent(e, "third")
+		third := receiptAcceptanceBuild(t, e, false)
+		receiptAcceptanceMarker(t, e, 2)
+		events := e.events(third)
+		receiptAcceptanceRan(t, events, receiptAcceptanceCommand, 0)
+		if shadow := receiptAcceptanceOne(t, events, "reuse_shadow"); shadow["would_reuse"] != false || shadow["reuse_sha256"] == receipts[0].Key {
+			t.Fatalf("changed tree did not miss the old key %s: %v", receipts[0].Key, shadow)
+		}
+	})
+	t.Run("variable", func(t *testing.T) {
+		e, _ := receiptAcceptanceFixture(t, receiptAcceptanceCommand)
+		receiptAcceptanceBuild(t, e, false)
+		_, receipts := receiptAcceptanceStore(t, e)
+		nextIntent(e, "second")
+		e.extraEnv = append(e.extraEnv, "KOGEN_ATTEMPT_ID=second", "KL_ATTEMPT=second", "SSH_AUTH_SOCK="+filepath.Join(e.aux, "agent"))
+		second := receiptAcceptanceBuild(t, e, false)
+		receiptAcceptanceMarker(t, e, 1)
+		receiptAcceptanceHit(t, e, second, receipts[0])
+	})
+}

@@ -102,14 +102,14 @@ func (b *Attempt) recordBaseline(ctx context.Context) error {
 	}
 	var findBase func(project.Check, string) (checkResult, bool)
 	if pointKnown && shadow != nil {
-		b.hostKeys.tree, b.hostKeys.key = before.tree, shadow.snapshot.Key
-		findBase = b.hostBaseFinder(before.tree)
+		b.hostKeys.tree, b.hostKeys.key = before.tree, shadow.wholeKey
+		findBase = b.hostBaseFinder(before.tree, shadow.snapshot)
 	}
 	for i, c := range b.Config.Checks {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		probe := shadow.probe(c.Run)
+		probe := shadow.probe(c)
 		if b.s.Getenv("KOGEN_BASELINE_REUSE") != "off" && probe.hit != nil && !b.reuseShadowOff() {
 			b.Run.Event(map[string]any{"event": "baseline_reuse_receipt", "name": c.Name,
 				"reuse_sha256": probe.key, "receipt": probe.hit.Log, "saved_wall_ms": probe.hit.WallMS})

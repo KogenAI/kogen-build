@@ -8,9 +8,11 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 
+	"github.com/KogenAI/kogen-coordinator/project"
 	"github.com/KogenAI/kogen-verification/verify"
 )
 
@@ -189,12 +191,39 @@ func appendReuseReceipts(path string, receipts ...reuseReceipt) error {
 }
 
 // baselineShadow is the shadow of one baseline: the receipt file as the baseline began, and the
-// one Verification snapshot of the baseline's start tree.
+// Verification snapshots of the baseline's trees, each made lazily and once: the whole start
+// tree, and the start tree without the Build's own Intent paths for a check that cannot read them.
 type baselineShadow struct {
 	b        *Attempt
 	path     string
 	receipts []reuseReceipt
-	snapshot verify.ReuseSnapshot
+	whole    string // the start tree
+	without  string // the start tree without the own Intent paths; empty when it is the same tree or unknown
+	snaps    map[string]verify.ReuseSnapshot
+}
+
+// snapshot is the Verification snapshot of tree, made on first use.
+func (sh *baselineShadow) snapshot(tree string) verify.ReuseSnapshot {
+	if s, ok := sh.snaps[tree]; ok {
+		return s
+	}
+	s := newReuseSnapshot(sh.b.s, sh.b.deps.Tools, tree, sh.b.Root)
+	sh.snaps[tree] = s
+	return s
+}
+
+// wholeKey is the reuse key of a command on the whole start tree (the host ledger's key).
+func (sh *baselineShadow) wholeKey(command string) string {
+	return sh.snapshot(sh.whole).Key(command)
+}
+
+// keyFor is the reuse key of a check: on the start tree without the own Intent paths when the
+// check cannot read them, else on the whole start tree.
+func (sh *baselineShadow) keyFor(c project.Check) string {
+	if sh.without != "" && !sh.b.readsOwnIntent(c) {
+		return sh.snapshot(sh.without).Key(c.Run)
+	}
+	return sh.wholeKey(c.Run)
 }
 
 // shadowProbe is the question asked of the shadow before a check runs.
@@ -203,8 +232,8 @@ type shadowProbe struct {
 	hit *reuseReceipt
 }
 
-// reuseShadowBegin starts the shadow of a baseline: it reads the receipt file and takes the
-// snapshot once, for every check of the baseline. tree is the start tree when the caller knows
+// reuseShadowBegin starts the shadow of a baseline: it reads the receipt file and finds the
+// start tree without the own Intent paths; snapshots are made lazily. tree is the start tree when the caller knows
 // it. Nil when the shadow is unavailable; the other methods then do nothing.
 func (b *Attempt) reuseShadowBegin(tree string) *baselineShadow {
 	if b.reuseShadowOff() {
@@ -226,15 +255,19 @@ func (b *Attempt) reuseShadowBegin(tree string) *baselineShadow {
 			return nil
 		}
 	}
-	return &baselineShadow{b: b, path: path, receipts: receipts, snapshot: newReuseSnapshot(b.s, b.deps.Tools, tree, b.Root)}
+	sh := &baselineShadow{b: b, path: path, receipts: receipts, whole: tree, snaps: map[string]verify.ReuseSnapshot{}}
+	if without, err := snapshotTree(b.checkRepo(), b.Start, append(slices.Clone(b.Excluded), b.ownIntentPaths()...)); err == nil && without != tree {
+		sh.without = without
+	}
+	return sh
 }
 
-// probe is the reuse key of a command and the newest green receipt under it, if any.
-func (sh *baselineShadow) probe(command string) shadowProbe {
+// probe is the reuse key of a check and the newest green receipt under it, if any.
+func (sh *baselineShadow) probe(c project.Check) shadowProbe {
 	if sh == nil {
 		return shadowProbe{}
 	}
-	p := shadowProbe{key: sh.snapshot.Key(command)}
+	p := shadowProbe{key: sh.keyFor(c)}
 	for i := len(sh.receipts) - 1; i >= 0; i-- {
 		if r := sh.receipts[i]; r.Key == p.key && r.Status == 0 {
 			p.hit = &sh.receipts[i]
