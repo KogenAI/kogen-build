@@ -14,4 +14,4 @@ const (
 )
 
 // finishReminder ends the feedback of a red whole-Intent pass that goes back to the builder.
-const finishReminder = `Reminder: finish means the whole approved Intent is implemented and every behavior it requires works through the real entry points that a user or an acceptance scenario reaches; helper-only or partially wired work will be red again.`
+const finishReminder = `Reminder: finish means the whole approved Intent is implemented and every behavior it requires works through the real entry points that a user or an acceptance scenario reaches; helper-only or partially wired work will be red again. Behaviour, output, diagnostics and error paths that the base commit already produces and the Intent does not name as changing must still be produced: compare each rewritten path with the base version before you call finish again.`
