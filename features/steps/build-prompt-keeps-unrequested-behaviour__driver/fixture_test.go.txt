@@ -1,0 +1,101 @@
+package build
+
+import (
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+)
+
+// The fixtures of the acceptance feature build-prompt-keeps-unrequested-behaviour: they write the
+// builder's instructions and the first request of a real native Build, run against the scripted
+// provider, into the folder named by KEEPS_RESULT_DIR. The step file judges the files. No real
+// model is called.
+
+const keepsBaseTool = "#!/bin/sh\n[ -f \"$1\" ] || { echo \"error: input file missing\" >&2; exit 2; }\necho \"legacy-export: on\"\ncat \"$1\"\n"
+
+const keepsRetireProse = "Retire the legacy-export behaviour of `tool.sh`: it must no longer print `legacy-export: on`."
+
+func keepsOut(t *testing.T, name, content string) {
+	t.Helper()
+	dir := os.Getenv("KEEPS_RESULT_DIR")
+	if dir == "" {
+		t.Fatal("KEEPS_RESULT_DIR is not set")
+	}
+	if err := os.WriteFile(filepath.Join(dir, name), []byte(content), 0o644); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// keepsLeaves collects every string of a decoded JSON value.
+func keepsLeaves(v any, out *[]string) {
+	switch x := v.(type) {
+	case string:
+		*out = append(*out, x)
+	case []any:
+		for _, it := range x {
+			keepsLeaves(it, out)
+		}
+	case map[string]any:
+		for _, it := range x {
+			keepsLeaves(it, out)
+		}
+	}
+}
+
+// keepsFixture is an Intent-approved repository whose base tool.sh prints a diagnostic line on a
+// missing input and a legacy-export line. prose, when not empty, is the Intent's body text.
+func keepsFixture(t *testing.T, prose string) *env {
+	t.Helper()
+	e := newEnv(t)
+	e.write("tool.sh", keepsBaseTool)
+	e.run("git", "add", "tool.sh")
+	e.run("git", "commit", "-qm", "fixture tool")
+	if prose != "" {
+		e.write(".kogen/intents/fixture/intent.md", "# Preserve the fixture\n\nSlug: fixture\nModel: not applicable — no model for this fixture\n\nAcceptance:\n- .kogen/intents/fixture/acceptance.feature\n- "+stepsFile+"\n\n"+prose+"\n\n## Tests\n- the fixture stays as it is: the acceptance scenario (existing)\n\n## Source comparison\n- addressed: retire the named behaviour; source request; contract Tests and acceptance.feature.\n\n## Feasibility\n- none\n")
+	}
+	e.approve()
+	return e
+}
+
+// keepsRun runs one scripted Build whose builder writes toolContent to tool.sh (when not empty) and
+// finishes, then records the first builder request's strings and the final tool.sh.
+func keepsRun(t *testing.T, e *env, toolContent string) {
+	t.Helper()
+	f := e.prov
+	writes := []any{"write_file", map[string]any{"path": "app.txt", "content": "candidate\n"}}
+	if toolContent != "" {
+		writes = append([]any{"write_file", map[string]any{"path": "tool.sh", "content": toolContent}}, writes...)
+	}
+	f.then(f.calls(append(writes, "finish", map[string]any{"summary": "done"})...))
+	before := e.head()
+	a := e.build()
+	if a.exit != 0 {
+		t.Fatalf("exit %d\n%s\n%s", a.exit, a.shown(), a.errs)
+	}
+	reqs := f.requests()
+	if len(reqs) == 0 {
+		t.Fatal("the scripted provider received no request")
+	}
+	var leaves []string
+	keepsLeaves(reqs[0], &leaves)
+	keepsOut(t, "first-request.txt", strings.Join(leaves, "\n\x00\n"))
+	moved := "no"
+	if e.head() != before {
+		moved = "yes"
+	}
+	keepsOut(t, "head-moved.txt", moved)
+	keepsOut(t, "final-tool.txt", e.run("git", "show", "HEAD:tool.sh"))
+}
+
+func TestKeepsInstructionDump(t *testing.T) {
+	keepsOut(t, "instructions.txt", BuilderInstructions())
+}
+
+func TestKeepsFirstRequestOfAScriptedBuild(t *testing.T) {
+	keepsRun(t, keepsFixture(t, ""), "")
+}
+
+func TestKeepsRetiredBehaviourRemovedOtherLinesStay(t *testing.T) {
+	keepsRun(t, keepsFixture(t, keepsRetireProse), "#!/bin/sh\n[ -f \"$1\" ] || { echo \"error: input file missing\" >&2; exit 2; }\ncat \"$1\"\n")
+}

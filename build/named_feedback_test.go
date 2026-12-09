@@ -300,8 +300,12 @@ func currentBuilderPrompt(s string) string {
 	const replacement = "Never run the project\x27s complete test suite or the whole gate, because Kogen runs it at finish; run only focused tests of the files being changed."
 	const next = "- Implement exactly what the Intent asks."
 	const edit = "- Change existing files with the write_file tool, not with shell commands such as sed, perl, tee or here-documents."
+	const finish = "- When the implementation is complete, call finish."
+	const keep = "- Keep behaviour the Intent does not name as changing: the output, diagnostics and error paths the current code already produces stay as they are, including on the code paths you rewrite. Before you finish, compare each rewritten path with the base version to confirm nothing the Intent left unmentioned was lost."
 	if strings.Contains(s, `\n`+next) {
-		return strings.ReplaceAll(strings.ReplaceAll(s, old, replacement), next, edit+`\n`+next)
+		s = strings.ReplaceAll(strings.ReplaceAll(s, old, replacement), next, edit+`\n`+next)
+		return strings.ReplaceAll(s, finish, keep+`\n`+finish)
 	}
-	return strings.ReplaceAll(strings.ReplaceAll(s, old, replacement), next, edit+"\n"+next)
+	s = strings.ReplaceAll(strings.ReplaceAll(s, old, replacement), next, edit+"\n"+next)
+	return strings.ReplaceAll(s, finish, keep+"\n"+finish)
 }
