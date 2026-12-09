@@ -559,7 +559,7 @@ func TestContextExternalNativeBytes(t *testing.T) {
 	}
 	for _, parts := range golden {
 		for part, text := range parts {
-			parts[part] = withoutLineupFile(text)
+			parts[part] = currentBuilderPrompt(withoutLineupFile(text))
 		}
 	}
 	d := diagnosticOf()

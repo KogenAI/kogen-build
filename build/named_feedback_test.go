@@ -227,6 +227,7 @@ func TestNamedFeedbackCompatibility(t *testing.T) {
 		if err := json.Unmarshal(raw, &want); err != nil {
 			t.Fatal(err)
 		}
+		want.Request["instructions"] = currentBuilderPrompt(want.Request["instructions"].(string))
 		eq(t, "ordinary assertion feedback", feedback, want.Feedback)
 		got, _ := json.Marshal(request)
 		exp, _ := json.Marshal(want.Request)
@@ -291,4 +292,16 @@ func TestWholeIntentRedFeedbackEndsWithTheFinishReminder(t *testing.T) {
 	if got := lastInput(req[1]); !strings.Contains(got, "Stage foundation failed; remain at this stage.") || strings.Contains(got, finishReminder) {
 		t.Fatalf("stage feedback %q", got)
 	}
+}
+
+// currentBuilderPrompt updates only the deliberately changed policy in frozen request fixtures.
+func currentBuilderPrompt(s string) string {
+	const old = "Kogen owns the complete acceptance/project gate at finish; avoid duplicating that whole gate in shell."
+	const replacement = "Never run the project\x27s complete test suite or the whole gate, because Kogen runs it at finish; run only focused tests of the files being changed."
+	const next = "- Implement exactly what the Intent asks."
+	const edit = "- Change existing files with the write_file tool, not with shell commands such as sed, perl, tee or here-documents."
+	if strings.Contains(s, `\n`+next) {
+		return strings.ReplaceAll(strings.ReplaceAll(s, old, replacement), next, edit+`\n`+next)
+	}
+	return strings.ReplaceAll(strings.ReplaceAll(s, old, replacement), next, edit+"\n"+next)
 }
