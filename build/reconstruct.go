@@ -447,11 +447,12 @@ func Reconstruct(s *sys.Session, in ReconstructInput) (Reconstruction, int, *Rec
 	prove := func() (*hold, map[string][]byte) {
 		return ev.eligibility(root, dir, repo.Head(), !locked, recs[digest])
 	}
-	if h, _ := prove(); h != nil {
+	h, receipts := prove()
+	if h != nil {
 		return heldProblem(ev.heldReport(dir, h))
 	}
 	if recs[digest] == nil {
-		if h := ev.archiveHold(in.Archive, digest); h != nil {
+		if h := ev.archiveHold(in.Archive, dir, raw, digest, receipts); h != nil {
 			return heldProblem(ev.heldReport(dir, h))
 		}
 	}
@@ -476,7 +477,7 @@ func Reconstruct(s *sys.Session, in ReconstructInput) (Reconstruction, int, *Rec
 	if rec != nil && rec.Phase == phaseCreated {
 		return rec.Report, 0, nil
 	}
-	h, receipts := prove()
+	h, receipts = prove()
 	if h != nil {
 		return heldProblem(ev.heldReport(dir, h))
 	}
@@ -677,7 +678,7 @@ func (e *reconEvidence) baselineHead() string {
 }
 
 // archiveHold refuses an archive destination that is not new (and not this reconstruction's own).
-func (e *reconEvidence) archiveHold(archive, digest string) *hold {
+func (e *reconEvidence) archiveHold(archive, dir string, raw []byte, digest string, receipts map[string][]byte) *hold {
 	if !filepath.IsAbs(archive) {
 		return e.holdOf("the archive destination is not an absolute path: "+archive, "name a new absolute directory with --archive")
 	}
@@ -686,23 +687,58 @@ func (e *reconEvidence) archiveHold(archive, digest string) *hold {
 		return nil
 	}
 	if err == nil && st.IsDir() {
-		if raw, err := readBounded(filepath.Join(archive, "manifest.json")); err == nil {
-			var m struct {
-				Evidence string `json:"evidence_sha256"`
-			}
-			if json.Unmarshal(raw, &m) == nil && m.Evidence == digest {
-				return nil
-			}
+		if err := e.validateArchive(archive, dir, raw, digest, receipts); err == nil {
+			return nil
 		}
 	}
 	return e.holdOf("the archive destination exists and is not this reconstruction's own archive: "+archive, "name a new directory with --archive")
+}
+
+// validateArchive checks the manifest identity and the actual bytes at the preserved layout's
+// paths. Expected contents come only from the input and the receipts proved by eligibility,
+// never from the candidate manifest's file claims.
+func (e *reconEvidence) validateArchive(archive, dir string, raw []byte, digest string, receipts map[string][]byte) error {
+	manifest, err := readBounded(filepath.Join(archive, "manifest.json"))
+	if err != nil {
+		return err
+	}
+	var m struct {
+		Evidence string `json:"evidence_sha256"`
+	}
+	if err := json.Unmarshal(manifest, &m); err != nil {
+		return err
+	}
+	if m.Evidence != digest {
+		return fmt.Errorf("the archive manifest does not match the evidence: %s", archive)
+	}
+	check := func(name string, expected []byte) error {
+		path := filepath.Join(archive, name)
+		data, err := readBounded(path)
+		if err != nil {
+			return err
+		}
+		if !bytes.Equal(data, expected) {
+			return fmt.Errorf("the archived bytes differ from the expected bytes: %s", path)
+		}
+		return nil
+	}
+	if err := check("evidence.json", raw); err != nil {
+		return err
+	}
+	for i, r := range e.prior(dir).Receipts {
+		name := fmt.Sprintf("receipts/%02d-%s", i+1, filepath.Base(r.Path))
+		if err := check(name, receipts[r.Path]); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // preserve writes the complete archive beside its destination and publishes it with one rename,
 // so the archive either does not exist or is complete and is never modified afterwards.
 func (e *reconEvidence) preserve(root, dir string, raw []byte, digest, archive string, receipts map[string][]byte) error {
 	if st, err := os.Lstat(archive); err == nil && st.IsDir() {
-		return nil // this reconstruction's own, already complete archive
+		return e.validateArchive(archive, dir, raw, digest, receipts)
 	}
 	parent := filepath.Dir(archive)
 	if err := mkdirPrivate(parent); err != nil {

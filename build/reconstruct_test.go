@@ -2,9 +2,11 @@ package build
 
 import (
 	"encoding/json"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 
@@ -218,6 +220,104 @@ func TestReconstructAdoptsItsOwnArchiveAndRefusesAnotherDirectory(t *testing.T) 
 	}
 	if r, code := f.run(""); code != 0 || r.State != reconCreated {
 		t.Fatalf("own archive not adopted: %d %+v", code, r)
+	}
+
+	for _, target := range []string{"evidence", "first receipt", "last receipt", "complete"} {
+		for _, change := range []string{"alter", "remove"} {
+			t.Run(target+"/"+change, func(t *testing.T) {
+				f := newReconFixture(t)
+				if r, code := f.run("preserved"); code != 1 || r.State != reconInterrupted {
+					t.Fatalf("setup: %d %+v", code, r)
+				}
+				if err := os.RemoveAll(filepath.Join(f.checkout, ".kogen")); err != nil {
+					t.Fatal(err)
+				}
+				read := func(path string) []byte {
+					t.Helper()
+					data, err := os.ReadFile(path)
+					if err != nil {
+						t.Fatal(err)
+					}
+					return data
+				}
+				raw := read(f.evidence)
+				var ev reconEvidence
+				if err := json.Unmarshal(raw, &ev); err != nil {
+					t.Fatal(err)
+				}
+				h, receipts := ev.eligibility(f.checkout, filepath.Dir(f.evidence), ev.Baseline.Head, true, nil)
+				if h != nil {
+					t.Fatalf("eligibility: %+v", h)
+				}
+				path := filepath.Join(f.archive, "evidence.json")
+				if target == "first receipt" || target == "last receipt" {
+					i := 0
+					if target == "last receipt" {
+						i = len(f.receipts) - 1
+					}
+					path = filepath.Join(f.archive, fmt.Sprintf("receipts/%02d-%s", i+1, filepath.Base(f.receipts[i])))
+				}
+				if target != "complete" {
+					if change == "remove" {
+						if err := os.Remove(path); err != nil {
+							t.Fatal(err)
+						}
+					} else if err := os.WriteFile(path, append(read(path), '\n'), 0o600); err != nil {
+						t.Fatal(err)
+					}
+				}
+				snapshot := func() map[string]string {
+					t.Helper()
+					files := map[string]string{f.evidence: string(read(f.evidence))}
+					for _, p := range f.receipts {
+						files[p] = string(read(p))
+					}
+					err := filepath.WalkDir(f.archive, func(p string, d os.DirEntry, err error) error {
+						if err != nil {
+							return err
+						}
+						if !d.IsDir() {
+							files[p] = string(read(p))
+						}
+						return nil
+					})
+					if err != nil {
+						t.Fatal(err)
+					}
+					return files
+				}
+				before := snapshot()
+				// Exercise the existing-directory route under the Build lock independently
+				// of preflight, so a preflight rejection cannot mask a preserve shortcut.
+				lock, err := git.AcquireBuild(f.checkout, sys.New())
+				if err != nil {
+					t.Fatal(err)
+				}
+				err = ev.preserve(f.checkout, filepath.Dir(f.evidence), raw, sha(raw), f.archive, receipts)
+				lock.Release()
+				valid := target == "complete"
+				if (err == nil) != valid {
+					t.Fatalf("preserve: valid=%v err=%v", valid, err)
+				}
+				r, code := f.run("")
+				if valid {
+					if code != 0 || r.State != reconCreated || len(r.Attempts) != 1 || len(r.Wakes) != 1 || f.records() != 1 {
+						t.Fatalf("complete archive not adopted: %d %+v", code, r)
+					}
+				} else {
+					if code != 1 || r.State != reconHeld || r.Reason == "" || r.Generation != nil || len(r.Attempts) != 0 || len(r.Wakes) != 0 || f.records() != 0 {
+						t.Fatalf("invalid archive advanced: %d %+v", code, r)
+					}
+					back, code, _ := ReadReconstruction(f.checkout, problem20Item, nil)
+					if code != 1 || back.State != reconAbsent {
+						t.Fatalf("held readback: %d %+v", code, back)
+					}
+				}
+				if !reflect.DeepEqual(before, snapshot()) {
+					t.Fatal("archive or source bytes changed during adoption")
+				}
+			})
+		}
 	}
 }
 

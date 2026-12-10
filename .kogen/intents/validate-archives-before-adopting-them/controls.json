@@ -1,0 +1,61 @@
+{
+  "correct": {
+    "files": {
+      "build/reconstruct.go": {
+        "patch": "--- a/build/reconstruct.go\n+++ b/build/reconstruct.go\n@@ -447,11 +447,10 @@\n \tprove := func() (*hold, map[string][]byte) {\n \t\treturn ev.eligibility(root, dir, repo.Head(), !locked, recs[digest])\n \t}\n-\tif h, _ := prove(); h != nil {\n+\tif h, receipts := prove(); h != nil {\n \t\treturn heldProblem(ev.heldReport(dir, h))\n-\t}\n-\tif recs[digest] == nil {\n-\t\tif h := ev.archiveHold(in.Archive, digest); h != nil {\n+\t} else if recs[digest] == nil {\n+\t\tif h := ev.archiveHold(in.Archive, digest, dir, raw, receipts); h != nil {\n \t\t\treturn heldProblem(ev.heldReport(dir, h))\n \t\t}\n \t}\n@@ -677,7 +676,7 @@\n }\n \n // archiveHold refuses an archive destination that is not new (and not this reconstruction's own).\n-func (e *reconEvidence) archiveHold(archive, digest string) *hold {\n+func (e *reconEvidence) archiveHold(archive, digest, dir string, raw []byte, receipts map[string][]byte) *hold {\n \tif !filepath.IsAbs(archive) {\n \t\treturn e.holdOf(\"the archive destination is not an absolute path: \"+archive, \"name a new absolute directory with --archive\")\n \t}\n@@ -686,13 +685,8 @@\n \t\treturn nil\n \t}\n \tif err == nil && st.IsDir() {\n-\t\tif raw, err := readBounded(filepath.Join(archive, \"manifest.json\")); err == nil {\n-\t\t\tvar m struct {\n-\t\t\t\tEvidence string `json:\"evidence_sha256\"`\n-\t\t\t}\n-\t\t\tif json.Unmarshal(raw, &m) == nil && m.Evidence == digest {\n-\t\t\t\treturn nil\n-\t\t\t}\n+\t\tif err := e.validateArchive(archive, digest, dir, raw, receipts); err == nil {\n+\t\t\treturn nil\n \t\t}\n \t}\n \treturn e.holdOf(\"the archive destination exists and is not this reconstruction's own archive: \"+archive, \"name a new directory with --archive\")\n@@ -702,7 +696,7 @@\n // so the archive either does not exist or is complete and is never modified afterwards.\n func (e *reconEvidence) preserve(root, dir string, raw []byte, digest, archive string, receipts map[string][]byte) error {\n \tif st, err := os.Lstat(archive); err == nil && st.IsDir() {\n-\t\treturn nil // this reconstruction's own, already complete archive\n+\t\treturn e.validateArchive(archive, digest, dir, raw, receipts)\n \t}\n \tparent := filepath.Dir(archive)\n \tif err := mkdirPrivate(parent); err != nil {\n@@ -760,3 +754,32 @@\n \t}\n \treturn syncDir(parent)\n }\n+\n+// validateArchive verifies expected bytes rather than trusting manifest claims.\n+func (e *reconEvidence) validateArchive(archive, digest, dir string, raw []byte, receipts map[string][]byte) error {\n+\tmanifest, err := readBounded(filepath.Join(archive, \"manifest.json\"))\n+\tif err != nil {\n+\t\treturn err\n+\t}\n+\tvar m struct {\n+\t\tEvidence string `json:\"evidence_sha256\"`\n+\t}\n+\tif err := json.Unmarshal(manifest, &m); err != nil {\n+\t\treturn err\n+\t}\n+\tif m.Evidence != digest {\n+\t\treturn fmt.Errorf(\"archive manifest does not match expected evidence\")\n+\t}\n+\tdata, err := readBounded(filepath.Join(archive, \"evidence.json\"))\n+\tif err != nil || !bytes.Equal(data, raw) {\n+\t\treturn fmt.Errorf(\"archived evidence is missing or differs from expected bytes\")\n+\t}\n+\tfor i, r := range e.prior(dir).Receipts {\n+\t\tname := fmt.Sprintf(\"receipts/%02d-%s\", i+1, filepath.Base(r.Path))\n+\t\tdata, err := readBounded(filepath.Join(archive, name))\n+\t\tif err != nil || !bytes.Equal(data, receipts[r.Path]) {\n+\t\t\treturn fmt.Errorf(\"archived receipt %s is missing or differs from expected bytes\", name)\n+\t\t}\n+\t}\n+\treturn nil\n+}\n"
+      }
+    }
+  },
+  "wrong": [
+    {
+      "name": "accept altered archived evidence",
+      "scenario": "Altered archive",
+      "step": "Then validate-archives-before-adopting-them: every candidate is held before reconstruction advances with no attempt or wake",
+      "files": {
+        "build/reconstruct.go": {
+          "patch": "--- a/build/reconstruct.go\n+++ b/build/reconstruct.go\n@@ -771,7 +771,7 @@\n \t\treturn fmt.Errorf(\"archive manifest does not match expected evidence\")\n \t}\n \tdata, err := readBounded(filepath.Join(archive, \"evidence.json\"))\n-\tif err != nil || !bytes.Equal(data, raw) {\n+\tif _ = data; err != nil {\n \t\treturn fmt.Errorf(\"archived evidence is missing or differs from expected bytes\")\n \t}\n \tfor i, r := range e.prior(dir).Receipts {\n"
+        }
+      }
+    },
+    {
+      "name": "accept altered archived receipts",
+      "scenario": "Altered archive",
+      "step": "Then validate-archives-before-adopting-them: every candidate is held before reconstruction advances with no attempt or wake",
+      "files": {
+        "build/reconstruct.go": {
+          "patch": "--- a/build/reconstruct.go\n+++ b/build/reconstruct.go\n@@ -777,7 +777,7 @@\n \tfor i, r := range e.prior(dir).Receipts {\n \t\tname := fmt.Sprintf(\"receipts/%02d-%s\", i+1, filepath.Base(r.Path))\n \t\tdata, err := readBounded(filepath.Join(archive, name))\n-\t\tif err != nil || !bytes.Equal(data, receipts[r.Path]) {\n+\t\tif _ = data; err != nil {\n \t\t\treturn fmt.Errorf(\"archived receipt %s is missing or differs from expected bytes\", name)\n \t\t}\n \t}\n"
+        }
+      }
+    },
+    {
+      "name": "accept missing archived evidence",
+      "scenario": "Missing archive bytes",
+      "step": "Then validate-archives-before-adopting-them: every candidate is held before reconstruction advances with no attempt or wake",
+      "files": {
+        "build/reconstruct.go": {
+          "patch": "--- a/build/reconstruct.go\n+++ b/build/reconstruct.go\n@@ -771,6 +771,7 @@\n \t\treturn fmt.Errorf(\"archive manifest does not match expected evidence\")\n \t}\n \tdata, err := readBounded(filepath.Join(archive, \"evidence.json\"))\n+\tif errors.Is(err, fs.ErrNotExist) { data, err = raw, nil }\n \tif err != nil || !bytes.Equal(data, raw) {\n \t\treturn fmt.Errorf(\"archived evidence is missing or differs from expected bytes\")\n \t}\n"
+        }
+      }
+    },
+    {
+      "name": "accept missing archived receipts",
+      "scenario": "Missing archive bytes",
+      "step": "Then validate-archives-before-adopting-them: every candidate is held before reconstruction advances with no attempt or wake",
+      "files": {
+        "build/reconstruct.go": {
+          "patch": "--- a/build/reconstruct.go\n+++ b/build/reconstruct.go\n@@ -777,6 +777,7 @@\n \tfor i, r := range e.prior(dir).Receipts {\n \t\tname := fmt.Sprintf(\"receipts/%02d-%s\", i+1, filepath.Base(r.Path))\n \t\tdata, err := readBounded(filepath.Join(archive, name))\n+\t\tif errors.Is(err, fs.ErrNotExist) { data, err = receipts[r.Path], nil }\n \t\tif err != nil || !bytes.Equal(data, receipts[r.Path]) {\n \t\t\treturn fmt.Errorf(\"archived receipt %s is missing or differs from expected bytes\", name)\n \t\t}\n"
+        }
+      }
+    },
+    {
+      "name": "reject even complete archive",
+      "scenario": "Complete archive",
+      "step": "Then validate-archives-before-adopting-them: reconstruction proceeds to a durable created attempt and wake without changing the archive",
+      "files": {
+        "build/reconstruct.go": {
+          "patch": "--- a/build/reconstruct.go\n+++ b/build/reconstruct.go\n@@ -767,7 +767,7 @@\n \tif err := json.Unmarshal(manifest, &m); err != nil {\n \t\treturn err\n \t}\n-\tif m.Evidence != digest {\n+\tif true {\n \t\treturn fmt.Errorf(\"archive manifest does not match expected evidence\")\n \t}\n \tdata, err := readBounded(filepath.Join(archive, \"evidence.json\"))\n"
+        }
+      }
+    }
+  ]
+}
