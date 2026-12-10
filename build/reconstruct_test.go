@@ -177,19 +177,43 @@ func TestReconstructResumesFromTheLastDurablePhase(t *testing.T) {
 			if (phase == "fenced") != (r.Generation != nil) {
 				t.Fatalf("generation after %s: %+v", phase, r.Generation)
 			}
-			manifest, _ := os.ReadFile(filepath.Join(f.archive, "manifest.json"))
+			snapshot := func() map[string]string {
+				t.Helper()
+				files := map[string]string{}
+				if err := filepath.WalkDir(f.archive, func(p string, d os.DirEntry, err error) error {
+					if err != nil {
+						return err
+					}
+					if !d.IsDir() {
+						data, err := os.ReadFile(p)
+						if err != nil {
+							return err
+						}
+						files[p] = string(data)
+					}
+					return nil
+				}); err != nil {
+					t.Fatal(err)
+				}
+				return files
+			}
+			before := snapshot()
 			back, code, _ := ReadReconstruction(f.checkout, problem20Item, nil)
 			if code != 1 || back.State != reconInterrupted {
 				t.Fatalf("readback: %d %+v", code, back)
 			}
-			done, code := f.run("")
-			if code != 0 || done.State != reconCreated || len(done.Attempts) != 1 {
+			stop := ""
+			if phase == "fenced" {
+				stop = "preserved" // An earlier stop must not restart preservation.
+			}
+			done, code := f.run(stop)
+			if code != 0 || done.State != reconCreated || len(done.Attempts) != 1 || len(done.Wakes) != 1 {
 				t.Fatalf("resume: %d %+v", code, done)
 			}
 			if phase == "fenced" && done.Generation.New != r.Generation.New {
 				t.Fatalf("the fenced generation was reallocated: %+v -> %+v", r.Generation, done.Generation)
 			}
-			if after, _ := os.ReadFile(filepath.Join(f.archive, "manifest.json")); string(after) != string(manifest) {
+			if !reflect.DeepEqual(before, snapshot()) {
 				t.Fatal("the archive changed after preservation")
 			}
 			if f.records() != 1 {

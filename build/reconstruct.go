@@ -148,9 +148,10 @@ type Reconstruction struct {
 
 // reconstructionRecord is the durable record, keyed by queue item and evidence digest.
 type reconstructionRecord struct {
-	Phase          string         `json:"phase"`
-	EvidenceSHA256 string         `json:"evidence_sha256"`
-	Report         Reconstruction `json:"report"`
+	Phase          string            `json:"phase"`
+	EvidenceSHA256 string            `json:"evidence_sha256"`
+	Preservation   map[string]string `json:"preservation"`
+	Report         Reconstruction    `json:"report"`
 }
 
 type reconEvidence struct {
@@ -504,10 +505,14 @@ func Reconstruct(s *sys.Session, in ReconstructInput) (Reconstruction, int, *Rec
 		if err := ev.preserve(root, dir, raw, digest, archive, receipts); err != nil {
 			return fail("preserving the prior evidence failed", err)
 		}
+		bindings, err := ev.bindPreservation(archive, dir, digest)
+		if err != nil {
+			return fail("binding the preserved archive failed", err)
+		}
 		r := ev.report(dir, reconInterrupted)
 		r.Archive = archive
 		r.NextAction = "rerun reconstruct with the same evidence file to fence the old generation and create the fresh attempt"
-		rec = &reconstructionRecord{Phase: phasePreserved, EvidenceSHA256: digest, Report: r}
+		rec = &reconstructionRecord{Phase: phasePreserved, EvidenceSHA256: digest, Preservation: bindings, Report: r}
 		if err := publishRecord(root, rec); err != nil {
 			rec = nil
 			return fail("recording the preserved phase failed", err)
@@ -665,6 +670,10 @@ func (e *reconEvidence) eligibility(root, dir, head string, checkLock bool, rec 
 		if _, err := os.Stat(filepath.Join(rec.Report.Archive, "manifest.json")); err != nil {
 			return e.holdOf("the archive preserved by this reconstruction is missing: "+rec.Report.Archive,
 				"restore the preserved archive "+rec.Report.Archive+"; it is never recreated over a different one"), nil
+		}
+		if err := e.verifyPreservation(rec, dir); err != nil {
+			return e.holdOf("the archive preserved by this reconstruction cannot be verified: "+err.Error(),
+				"restore the preserved archive "+rec.Report.Archive+" byte-identically; missing preservation bindings cannot be regenerated from the archive"), nil
 		}
 	}
 	return nil, receipts
