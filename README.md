@@ -47,6 +47,8 @@ The independent review and repair itself (the native and the external-executor r
 
 ## Testing
 
+Run `make check` as the one command before finishing a change.
+
 Use Go 1.27.2 (as specified in `go.mod`) and Node.js 24 with npm. From a public clone, install the real Cucumber tools used by some tests:
 
 ```sh
