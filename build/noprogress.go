@@ -6,7 +6,6 @@ import (
 	"strings"
 
 	"github.com/KogenAI/kogen-executor/core"
-	"github.com/KogenAI/kogen-executor/executor"
 	"github.com/KogenAI/kogen-loop/sys"
 	"github.com/KogenAI/kogen-verification/verify"
 )
@@ -76,7 +75,7 @@ func (b *Attempt) externalStalled(stage string, pass verify.Pass) error {
 		"event": "executor_no_progress", "rounds": b.Executor.Rounds,
 		"fingerprint": fingerprint, "failing": core.NonNil(pass.Failing),
 	})
-	e := executor.RoundLimit(b.Executor.Rounds)
+	e := sys.Fail("candidate", "executor_round_limit", "identical red pass limit reached: "+itoa(externalNoProgressPasses)+" consecutive identical red passes without a verified, reviewed candidate; the candidate is left in place", 1)
 	if stage != "" {
 		e.Lines = append(e.Lines, "stage: "+stage)
 	}
@@ -112,7 +111,7 @@ func (b *Attempt) repeatedFailure(stage string, pass verify.Pass) error {
 	}
 	b.Run.Event(map[string]any{"event": "no_progress", "fingerprint": fingerprint, "count": w.redCount, "failing": core.NonNil(pass.Failing)})
 	e := sys.Fail("candidate", "no_progress", "four consecutive verification passes have identical failures; edits are left in place", 1)
-	e.Lines = []string{"failing: " + strings.Join(pass.Failing, ", ")}
+	e.Lines = []string{"identical failure pass limit: 4", "failing: " + strings.Join(pass.Failing, ", ")}
 	if items := missingAcceptanceItems(pass); len(items) > 0 {
 		e.Lines = append(e.Lines, "scenarios: "+strings.Join(items, ", "))
 	}
@@ -250,6 +249,7 @@ func (b *Attempt) noEditRound(stage string) (feedback string, check bool, err er
 	e := sys.Fail("candidate", "no_progress", "no edits: round "+itoa(b.Round)+" made no edits after the builder was told round "+
 		itoa(red.noticeRound)+" made none; verification pass "+itoa(pass.N)+" is still red and was not run again; edits are left in place", 1)
 	e.Lines = []string{
+		"unchanged red-tree rounds limit: 2 (one notice, then stop)",
 		"candidate tree: " + pass.Tree,
 		"failing: " + strings.Join(pass.Failing, ", "),
 		"first failure: " + firstFailure(pass),

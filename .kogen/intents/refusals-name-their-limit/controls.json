@@ -1,0 +1,41 @@
+{
+  "correct": {
+    "files": {
+      "build/noprogress.go": {
+        "patch": "--- a/build/noprogress.go\n+++ b/build/noprogress.go\n@@ -77,6 +77,7 @@\n \t\t\"fingerprint\": fingerprint, \"failing\": core.NonNil(pass.Failing),\n \t})\n \te := executor.RoundLimit(b.Executor.Rounds)\n+\te.Lines = append(e.Lines, \"identical red pass limit: \"+itoa(externalNoProgressPasses))\n \tif stage != \"\" {\n \t\te.Lines = append(e.Lines, \"stage: \"+stage)\n \t}\n"
+      }
+    }
+  },
+  "wrong": [
+    {
+      "name": "generic refusal",
+      "scenario": "kogen-build refuses a request because it reached a configured limit. Outcome: the refusal names the specific limit and its configured value; refusals that omit either are rejected. Reject an implementation that gives only a generic refusal without identifying the limiting value.",
+      "step": "Then refusals-name-their-limit: each refusal identifies the reached limit and its value",
+      "files": {
+        "build/noprogress.go": {
+          "patch": "--- a/build/noprogress.go\n+++ b/build/noprogress.go\n@@ -77,7 +77,7 @@\n \t\t\"fingerprint\": fingerprint, \"failing\": core.NonNil(pass.Failing),\n \t})\n \te := executor.RoundLimit(b.Executor.Rounds)\n-\te.Lines = append(e.Lines, \"identical red pass limit: \"+itoa(externalNoProgressPasses))\n+\te.Lines = append(e.Lines, \"limit reached\")\n \tif stage != \"\" {\n \t\te.Lines = append(e.Lines, \"stage: \"+stage)\n \t}\n"
+        }
+      }
+    },
+    {
+      "name": "limit name without value",
+      "scenario": "kogen-build refuses a request because it reached a configured limit. Outcome: the refusal names the specific limit and its configured value; refusals that omit either are rejected. Reject an implementation that gives only a generic refusal without identifying the limiting value.",
+      "step": "Then refusals-name-their-limit: each refusal identifies the reached limit and its value",
+      "files": {
+        "build/noprogress.go": {
+          "patch": "--- a/build/noprogress.go\n+++ b/build/noprogress.go\n@@ -77,7 +77,7 @@\n \t\t\"fingerprint\": fingerprint, \"failing\": core.NonNil(pass.Failing),\n \t})\n \te := executor.RoundLimit(b.Executor.Rounds)\n-\te.Lines = append(e.Lines, \"identical red pass limit: \"+itoa(externalNoProgressPasses))\n+\te.Lines = append(e.Lines, \"identical red pass limit reached\")\n \tif stage != \"\" {\n \t\te.Lines = append(e.Lines, \"stage: \"+stage)\n \t}\n"
+        }
+      }
+    },
+    {
+      "name": "value without limit name",
+      "scenario": "kogen-build refuses a request because it reached a configured limit. Outcome: the refusal names the specific limit and its configured value; refusals that omit either are rejected. Reject an implementation that gives only a generic refusal without identifying the limiting value.",
+      "step": "Then refusals-name-their-limit: each refusal identifies the reached limit and its value",
+      "files": {
+        "build/noprogress.go": {
+          "patch": "--- a/build/noprogress.go\n+++ b/build/noprogress.go\n@@ -77,7 +77,7 @@\n \t\t\"fingerprint\": fingerprint, \"failing\": core.NonNil(pass.Failing),\n \t})\n \te := executor.RoundLimit(b.Executor.Rounds)\n-\te.Lines = append(e.Lines, \"identical red pass limit: \"+itoa(externalNoProgressPasses))\n+\te.Lines = append(e.Lines, \"limit: \"+itoa(externalNoProgressPasses))\n \tif stage != \"\" {\n \t\te.Lines = append(e.Lines, \"stage: \"+stage)\n \t}\n"
+        }
+      }
+    }
+  ]
+}

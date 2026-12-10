@@ -29,11 +29,12 @@ func TestExternalNoProgressStopsOnThirdIdenticalRed(t *testing.T) {
 	reviews := 0
 	f := newFakeExecutor(t, externalWritesApp("red\n", harnessUsage(1, 0, 1, 0)))
 	f.reportsWrites = true
+	f.desc.Capabilities.MaxRounds = 8
 	a := e.build(withExecutor(f, &reviews))
 	if a.exit != 1 {
 		t.Fatalf("exit %d\n%s", a.exit, a.shown())
 	}
-	contains(t, "stdout", a.out.String(), "candidate/executor_round_limit: the executor used its 3 rounds without a verified, reviewed candidate; the candidate is left in place\n")
+	contains(t, "stdout", a.out.String(), "candidate/executor_round_limit: identical red pass limit reached: 3 consecutive identical red passes without a verified, reviewed candidate; the candidate is left in place\n")
 	contains(t, "stdout", a.out.String(), "  failing: ")
 	contains(t, "stdout", a.out.String(), "  edited: app.txt\n")
 	eq(t, "rounds", len(f.seen()), 3)
@@ -81,6 +82,7 @@ func TestExternalRoundsWithoutEditsGetANoticeThenStopAsNoProgress(t *testing.T) 
 		t.Fatalf("exit %d\n%s", a.exit, a.shown())
 	}
 	contains(t, "stdout", a.out.String(), "candidate/no_progress: no edits: round 3 made no edits after the builder was told round 2 made none;")
+	contains(t, "limit", a.out.String(), "unchanged red-tree rounds limit: 2")
 	seen := f.seen()
 	eq(t, "rounds", len(seen), 3)
 	eq(t, "round 3 input", seen[2].Feedback, noEditNoticeText)
@@ -153,6 +155,7 @@ func TestExternalRepeatedFailureWithFreshTreesStops(t *testing.T) {
 	eq(t, "passes", passEvents(t, e, id), 4)
 	eq(t, "rounds", len(f.seen()), 4)
 	contains(t, "diagnostic", a.out.String(), "candidate/no_progress")
+	contains(t, "limit", a.out.String(), "identical failure pass limit: 4")
 	contains(t, "scenario", a.out.String(), "First (line 2)")
 	events := eventsNamed(e.events(id), "no_progress")
 	if len(events) != 1 {
