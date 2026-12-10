@@ -1,0 +1,101 @@
+package build
+
+import (
+    "bytes"
+    "encoding/json"
+    "errors"
+    "fmt"
+    "net/http"
+    "os"
+    "os/exec"
+    "path/filepath"
+    "strings"
+    "testing"
+
+    "github.com/KogenAI/kogen-coordinator/project"
+)
+
+// TestActiveMoveWitness uses the real standalone binary, an isolated Git checkout and the
+// repository's loopback scripted provider. The reference mode uses the already-supported
+// held-commit continuation to exercise the observer on real successful output.
+func TestActiveMoveWitness(t *testing.T) {
+    mode := os.Getenv("KOGEN_ACTIVE_MOVE_MODE")
+    e := newEnv(t)
+    e.credentials()
+    logPath := filepath.Join(e.aux, "checks.log")
+    script := filepath.Join(e.aux, "check.sh")
+    cfg, err := project.LoadConfig(e.root)
+    if err != nil { t.Fatal(err) }
+    cfg.Checks = []project.Check{{Name: "tree-witness", Run: shellQuote(script)}}
+    e.writeConfig(cfg)
+    e.run("git", "add", ".kogen/project.yaml")
+    e.run("git", "commit", "-qm", "configure check")
+    e.approve()
+    start := e.head()
+
+    // Construct an upstream commit with a private index, without changing candidate files.
+    source := filepath.Join(e.aux, "upstream")
+    if err := os.WriteFile(source, []byte("upstream\n"), 0600); err != nil { t.Fatal(err) }
+    blob := e.gitOut("hash-object", "-w", source)
+    oldEnv := e.git
+    e.git = append(append([]string{}, oldEnv...), "GIT_INDEX_FILE="+filepath.Join(e.aux, "upstream-index"))
+    e.run("git", "read-tree", start)
+    target := "upstream.txt"
+    if mode == "conflict" { target = "app.txt" }
+    e.run("git", "update-index", "--add", "--cacheinfo", "100644,"+blob+","+target)
+    tree := e.gitOut("write-tree")
+    dest := e.gitOut("commit-tree", tree, "-p", start, "-m", "upstream change")
+    e.git = oldEnv
+
+    // The branch advances in the real checkout while the first independent review is
+    // responding, after the candidate passed its original checks.
+    move := ":"
+    body := fmt.Sprintf("#!/bin/sh\nset -e\nprintf '%%s:' \"$(cat app.txt)\" >> %s\nif test -f upstream.txt; then cat upstream.txt >> %s; else echo original >> %s; fi\n%s\n", shellQuote(logPath), shellQuote(logPath), shellQuote(logPath), move)
+    if err := os.WriteFile(script, []byte(body), 0700); err != nil { t.Fatal(err) }
+    bin := filepath.Join(t.TempDir(), "kogen-build")
+    if out, err := exec.Command("go", "build", "-o", bin, "../cmd/kogen-build").CombinedOutput(); err != nil { t.Fatalf("build CLI: %v\n%s", err, out) }
+    invoke := func(args ...string) (int,string,string) {
+        cmd := exec.Command(bin, append(args, "--project", e.root)...)
+        cmd.Env = isolatedEnv("HOME="+e.home, "KOGEN_PROVIDER_URL="+e.prov.srv.URL, "KOGEN_AUTH_URL="+e.prov.srv.URL, "KOGEN_BASELINE_REUSE=off")
+        var stderr bytes.Buffer
+        cmd.Stderr = &stderr
+        out, err := cmd.Output()
+        var ex *exec.ExitError
+        if errors.As(err, &ex) { return ex.ExitCode(), string(out), stderr.String() }
+        if err != nil { t.Fatalf("invoke %v: %v", args, err) }
+        return 0,string(out),stderr.String()
+    }
+    e.prov.then(landScript(e.prov)...)
+    firstReview := submit(e.prov, "approve")
+    if mode != "reference" {
+        firstReview = func(w http.ResponseWriter, r *http.Request) {
+            cmd := exec.Command("git", "update-ref", "refs/heads/main", dest, start)
+            cmd.Dir, cmd.Env = e.root, e.git
+            if out, err := cmd.CombinedOutput(); err != nil { t.Errorf("advance branch: %v: %s", err, out) }
+            submit(e.prov, "approve")(w, r)
+        }
+    }
+    e.prov.then(firstReview, submit(e.prov,"approve"), submit(e.prov,"approve"))
+    if mode == "reference" { e.hook("pre-commit", "exit 1\n") }
+    exit, stdout, stderr := invoke("build", "--slug", testSlug)
+    if mode == "reference" {
+        if exit != 3 || e.head() != start { t.Fatalf("reference expected held commit: exit %d %s %s", exit, stdout, stderr) }
+        id := e.onlyRun()
+        if err := os.Remove(filepath.Join(e.hooks,"pre-commit")); err != nil { t.Fatal(err) }
+        e.run("git", "update-ref", "refs/heads/main", dest, start)
+        exit, stdout, stderr = invoke("resume", "--id", id)
+    }
+    rawLog, err := os.ReadFile(logPath)
+    if err != nil { t.Fatal(err) }
+    head := e.head()
+    parent := e.gitOut("rev-parse", "HEAD^")
+    contents := e.read("app.txt")
+    upstream := ""
+    if b, err := os.ReadFile(filepath.Join(e.root,"upstream.txt")); err == nil { upstream = string(b) }
+    var events []map[string]any
+    for _, id := range e.runIDs() { events = append(events, e.events(id)... ) }
+    w := map[string]any{"start":start,"destination":dest,"head":head,"parent":parent,"app":contents,"upstream":upstream,"check_log":strings.Split(strings.TrimSpace(string(rawLog)),"\n"),"exit":exit,"stdout":stdout,"stderr":stderr,"events":events,"requests":e.prov.count()}
+    data, err := json.Marshal(w)
+    if err != nil { t.Fatal(err) }
+    if err := os.WriteFile(os.Getenv("KOGEN_ACTIVE_MOVE_REPORT"), data, 0600); err != nil { t.Fatal(err) }
+}

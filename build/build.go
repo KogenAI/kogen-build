@@ -52,6 +52,7 @@ type Attempt struct {
 	deps            Deps
 	observationEnv  []string // private Git object store during model-free preflight only
 	freshCorrection bool     // every correction verification runs all configured checks
+	activeRebase    bool     // a moved active base must not restart builder work
 	repo            *git.Repo
 	cache           *provider.Cache
 	facts           *localFacts

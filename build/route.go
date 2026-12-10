@@ -5,6 +5,7 @@ import (
 	"fmt"
 
 	"github.com/KogenAI/kogen-coordinator/route"
+	"github.com/KogenAI/kogen-loop/sys"
 	"github.com/KogenAI/kogen-verification/verify"
 )
 
@@ -27,10 +28,19 @@ var _ route.Steps[verify.Pass, Approved] = steps{}
 // followed by the whole gate, which stays mandatory before review and commit.
 func (s steps) Verify(ctx context.Context, builderPass bool) (verify.Pass, bool, string, error) {
 	b := s.b
+	if b.repo.Head() != "" && b.repo.Head() != b.Start {
+		if err := b.rebaseActive(); err != nil {
+			return verify.Pass{}, false, "", err
+		}
+		builderPass = false
+	}
 	if builderPass {
 		pass, feedback, red, err := b.affectedFirst(ctx)
 		if err != nil {
 			return verify.Pass{}, false, "", err
+		}
+		if b.repo.Head() != "" && b.repo.Head() != b.Start {
+			return s.Verify(ctx, false)
 		}
 		if red {
 			return pass, false, feedback, nil
@@ -40,16 +50,16 @@ func (s steps) Verify(ctx context.Context, builderPass bool) (verify.Pass, bool,
 		if last, ok, err := b.unchangedSinceGreenPass(); err != nil {
 			return verify.Pass{}, false, "", err
 		} else if ok {
-			b.Run.Event(map[string]any{
-				"event": "verify_skipped", "pass": last.N, "tree": last.Tree,
-				"message": "verification after review skipped: the candidate tree is unchanged since the last green verification pass",
-			})
+			b.Run.Event(map[string]any{"event": "verify_skipped", "pass": last.N, "tree": last.Tree, "message": "verification after review skipped: the candidate tree is unchanged since the last green verification pass"})
 			return last, true, "", nil
 		}
 	}
 	pass, err := b.Verify(ctx)
 	if err != nil {
 		return verify.Pass{}, false, "", err
+	}
+	if b.repo.Head() != "" && b.repo.Head() != b.Start {
+		return s.Verify(ctx, false)
 	}
 	if builderPass {
 		if err := b.hostOrBaseStop(pass); err != nil {
@@ -67,6 +77,9 @@ func (s steps) Verify(ctx context.Context, builderPass bool) (verify.Pass, bool,
 	b.remember("", pass)
 	editedNotice := b.unmovedNotice("", pass)
 	if !pass.Green {
+		if b.activeRebase {
+			return pass, false, "", sys.Fail("verification", "moved_base_red", "the rebased candidate failed fresh verification and stays uncommitted:\n"+b.PassFeedback(pass, "finish"), 1)
+		}
 		b.Repairs++
 		return pass, false, withNotice(editedNotice, b.PassFeedback(pass, "finish")), nil
 	}
@@ -129,5 +142,11 @@ func (s steps) Approved(context.Context) (Approved, error) {
 }
 
 func (s steps) Commit(ctx context.Context, ap Approved, restart bool) (bool, error) {
+	if restart && s.b.repo.Head() != s.b.Start && s.b.repo.Head() != "" {
+		if err := s.b.rebaseActive(); err != nil {
+			return false, err
+		}
+		return true, nil
+	}
 	return s.b.commitApproved(ctx, ap, restart)
 }

@@ -331,14 +331,13 @@ func TestExternalProtectedMutationStopsWithBaselineChanged(t *testing.T) {
 	eq(t, "rounds", len(f.seen()), 1)
 }
 
-func TestExternalHeadMoveStops(t *testing.T) {
+func TestExternalMissingHeadStops(t *testing.T) {
 	t.Parallel()
 	e := newEnv(t)
 	e.useExecutor("")
-	start := e.head()
 	reviews := 0
 	f := newFakeExecutor(t, func(n int, ctx context.Context, root string, in executor.Input) (executor.RoundResult, error) {
-		cmd := exec.Command("git", "commit", "--allow-empty", "-qm", "moved by the executor")
+		cmd := exec.Command("git", "update-ref", "-d", "HEAD")
 		cmd.Dir, cmd.Env = root, e.git
 		if out, err := cmd.CombinedOutput(); err != nil {
 			t.Errorf("git commit: %v\n%s", err, out)
@@ -350,9 +349,6 @@ func TestExternalHeadMoveStops(t *testing.T) {
 		t.Fatalf("exit %d\n%s", a.exit, a.shown())
 	}
 	contains(t, "stdout", a.out.String(), "candidate/head_moved")
-	if e.head() == start {
-		t.Fatal("the fake did not move HEAD")
-	}
 	eq(t, "reviews", reviews, 0)
 }
 

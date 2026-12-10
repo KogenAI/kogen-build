@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -285,14 +284,6 @@ func TestClaudeLineupReviewExactTree(t *testing.T) {
 				writeFile(t, filepath.Join(root, project.FeaturePath(testSlug)), "Feature: weakened\n", 0o644)
 				return executor.RoundResult{Structured: verdictJSON("approve")}, nil
 			}, "candidate/baseline_changed"},
-			"head moved": {func(t *testing.T, n int, root string) (executor.RoundResult, error) {
-				c := exec.Command("git", "-c", "user.name=x", "-c", "user.email=x@example.invalid", "commit", "-q", "--allow-empty", "--no-verify", "--no-gpg-sign", "-m", "sneaky")
-				c.Dir = root
-				if out, err := c.CombinedOutput(); err != nil {
-					t.Fatalf("%v %s", err, out)
-				}
-				return executor.RoundResult{Structured: verdictJSON("approve")}, nil
-			}, "candidate/head_moved"},
 		}
 		for name, tc := range cases {
 			t.Run(name, func(t *testing.T) {
@@ -306,10 +297,8 @@ func TestClaudeLineupReviewExactTree(t *testing.T) {
 				}
 				a := e.build(withLineup(f))
 				wantStop(t, a, tc.want)
-				if name != "head moved" {
-					eq(t, "HEAD", e.head(), start)
-				}
-				if e.gitOut("rev-list", "--count", "HEAD") != e.gitOut("rev-list", "--count", start) && name != "head moved" {
+				eq(t, "HEAD", e.head(), start)
+				if e.gitOut("rev-list", "--count", "HEAD") != e.gitOut("rev-list", "--count", start) {
 					t.Fatal("a commit was created")
 				}
 			})
@@ -568,4 +557,54 @@ func wantStop(t *testing.T, a *attempt, want string) string {
 	}
 	contains(t, "stop", a.shown(), want+":")
 	return a.shown()
+}
+
+func TestExternalReviewRebasesMovedBase(t *testing.T) {
+	e := newEnv(t)
+	e.useLineup("")
+	start := e.head()
+	dest := e.gitOut("commit-tree", e.gitOut("rev-parse", start+"^{tree}"), "-p", start, "-m", "upstream")
+	f := newLineupExec(t)
+	reviews := 0
+	f.review = func(n int, root string, in executor.Input, task executor.Task) (executor.RoundResult, error) {
+		reviews++
+		if reviews == 1 {
+			e.run("git", "update-ref", "refs/heads/main", dest, start)
+		}
+		return executor.RoundResult{Structured: verdictJSON("approve")}, nil
+	}
+	a := e.build(withLineup(f))
+	if a.exit != 0 {
+		t.Fatalf("exit %d: %s", a.exit, a.shown())
+	}
+	eq(t, "parent", e.gitOut("rev-parse", "HEAD^"), dest)
+	eq(t, "candidate", e.read("app.txt"), "candidate\n")
+	if reviews < 2 {
+		t.Fatalf("rebased tree was not reviewed: %d reviews", reviews)
+	}
+}
+
+func TestExternalBuilderRebasesBeforeVerification(t *testing.T) {
+	e := newEnv(t)
+	e.useLineup("")
+	start := e.head()
+	dest := e.gitOut("commit-tree", e.gitOut("rev-parse", start+"^{tree}"), "-p", start, "-m", "upstream")
+	f := newLineupExec(t)
+	builds := 0
+	f.build = func(n int, root string, in executor.Input) (executor.RoundResult, error) {
+		builds++
+		lineupWriteApp(t, root, "candidate\n")
+		e.run("git", "update-ref", "refs/heads/main", dest, start)
+		return executor.RoundResult{Claim: "done"}, nil
+	}
+	f.review = func(n int, root string, in executor.Input, task executor.Task) (executor.RoundResult, error) {
+		return executor.RoundResult{Structured: verdictJSON("approve")}, nil
+	}
+	a := e.build(withLineup(f))
+	if a.exit != 0 {
+		t.Fatalf("exit %d: %s", a.exit, a.shown())
+	}
+	eq(t, "parent", e.gitOut("rev-parse", "HEAD^"), dest)
+	eq(t, "candidate", e.read("app.txt"), "candidate\n")
+	eq(t, "builder rounds", builds, 1)
 }

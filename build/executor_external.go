@@ -204,8 +204,10 @@ func (b *Attempt) runGuardedRound(ctx context.Context, sess executor.Session, in
 	if guardErr := b.BaselineIntact(); guardErr != nil {
 		return res, guardErr
 	}
-	if guardErr := b.headIntact(); guardErr != nil {
-		return res, guardErr
+	if err != nil || b.repo.Head() == "" || (res.Ending != executor.EndFinish && res.Ending != executor.EndNoCall && res.Ending != executor.EndBlocker) {
+		if guardErr := b.headIntact(); guardErr != nil {
+			return res, guardErr
+		}
 	}
 	if err != nil {
 		if e, ok := sys.AsError(err); ok && e.Class == "executor" && e.Reason == executor.ReasonInterrupted {
