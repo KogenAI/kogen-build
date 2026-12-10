@@ -1,0 +1,96 @@
+package build
+
+import (
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"github.com/KogenAI/kogen-coordinator/project"
+)
+
+// The fixtures of the acceptance feature kogen-build-reads-principles: each runs one real native
+// Build against the scripted provider in a repository whose untracked knowledge files are the
+// ones the test writes, and records what the provider received into the folder named by
+// KNOWLEDGE_RESULT_DIR. The step file judges the files. No real model is called.
+
+const knowledgeDir = ".kogen/local/knowledge/"
+
+// knowledgeFile is the text of one knowledge file, which the step file passes in the environment
+// variable named by env; an empty or unset variable means the file does not exist.
+func knowledgeFile(env string) string { return os.Getenv(env) }
+
+func knowledgeOut(t *testing.T, name, content string) {
+	t.Helper()
+	dir := os.Getenv("KNOWLEDGE_RESULT_DIR")
+	if dir == "" {
+		t.Fatal("KNOWLEDGE_RESULT_DIR is not set")
+	}
+	if err := os.WriteFile(filepath.Join(dir, name), []byte(content), 0o644); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func knowledgeLeaves(v any, out *[]string) {
+	switch x := v.(type) {
+	case string:
+		*out = append(*out, x)
+	case []any:
+		for _, it := range x {
+			knowledgeLeaves(it, out)
+		}
+	case map[string]any:
+		for _, it := range x {
+			knowledgeLeaves(it, out)
+		}
+	}
+}
+
+// knowledgeRun writes the given files under .kogen/local/knowledge/, runs one scripted Build that
+// writes app.txt and finishes, and records the input of the builder's first request, the input of
+// every request, the Intent's text, the Build's exit status and whether HEAD moved.
+func knowledgeRun(t *testing.T, files map[string]string) {
+	t.Helper()
+	e := newEnv(t)
+	for name, text := range files {
+		e.write(knowledgeDir+name, text)
+	}
+	f := e.prov
+	f.then(f.calls("write_file", map[string]any{"path": "app.txt", "content": "candidate\n"}, "finish", map[string]any{"summary": "done"}))
+	before := e.head()
+	a := e.build()
+	reqs := f.requests()
+	if len(reqs) == 0 {
+		t.Fatalf("the scripted provider received no request (exit %d)\n%s\n%s", a.exit, a.shown(), a.errs)
+	}
+	var first, all []string
+	knowledgeLeaves(reqs[0], &first)
+	for _, r := range reqs {
+		knowledgeLeaves(r, &all)
+	}
+	knowledgeOut(t, "first-request.txt", strings.Join(first, "\n\x00\n"))
+	knowledgeOut(t, "all-requests.txt", strings.Join(all, "\n\x00\n"))
+	knowledgeOut(t, "intent.txt", e.read(project.IntentMDPath(testSlug)))
+	knowledgeOut(t, "exit.txt", itoa(a.exit)+"\n")
+	moved := "no"
+	if e.head() != before {
+		moved = "yes"
+	}
+	knowledgeOut(t, "head-moved.txt", moved)
+}
+
+func TestKnowledgeBuildWithFile(t *testing.T) {
+	knowledgeRun(t, map[string]string{"build.md": knowledgeFile("KNOWLEDGE_TEXT_BUILD")})
+}
+
+func TestKnowledgeBuildWithoutFile(t *testing.T) {
+	knowledgeRun(t, nil)
+}
+
+func TestKnowledgeBuildBesideOtherFiles(t *testing.T) {
+	knowledgeRun(t, map[string]string{
+		"build.md":  knowledgeFile("KNOWLEDGE_TEXT_BUILD"),
+		"shape.md":  knowledgeFile("KNOWLEDGE_TEXT_SHAPE"),
+		"review.md": knowledgeFile("KNOWLEDGE_TEXT_REVIEW"),
+	})
+}

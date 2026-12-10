@@ -41,6 +41,10 @@ func (b *Attempt) brief() (executor.Brief, error) {
 	if err != nil {
 		return executor.Brief{}, err
 	}
+	knowledge := ""
+	if t, err := readFile(b.Root, ".kogen/local/knowledge/build.md"); err == nil {
+		knowledge = "# Knowledge for the Build phase (.kogen/local/knowledge/build.md)\n\n" + string(t) + "\n\n"
+	}
 	readme := "(no README.md)"
 	if t, err := readFile(b.Root, "README.md"); err == nil {
 		readme = string(t)
@@ -72,6 +76,7 @@ func (b *Attempt) brief() (executor.Brief, error) {
 	stable := project.SourceMessage(b.SourceProvenance) + "\n\n" +
 		"# Intent: " + b.intent.Title + "\n\n" +
 		"```markdown\n" + b.intent.Text + "```\n\n" +
+		knowledge +
 		"# Acceptance feature (" + featurePath + ")\n\n" +
 		"```gherkin\n" + string(feature) + "```\n" +
 		modelText + "\n" +
