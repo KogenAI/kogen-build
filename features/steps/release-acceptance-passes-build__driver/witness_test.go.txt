@@ -1,0 +1,33 @@
+package build
+
+import (
+ "bytes"
+ "encoding/json"
+ "errors"
+ "net/http"
+ "os"
+ "os/exec"
+ "path/filepath"
+ "testing"
+)
+
+func TestReleaseMoveWitness(t *testing.T) {
+ e := newEnv(t); e.credentials()
+ bin := filepath.Join(t.TempDir(), "kogen-build")
+ if out, err := exec.Command("go", "build", "-o", bin, "../cmd/kogen-build").CombinedOutput(); err != nil { t.Fatalf("compile CLI: %v %s", err, out) }
+ f := e.prov
+ f.then(f.calls("write_file", map[string]any{"path":"app.txt","content":"candidate\n"}))
+ f.then(func(w http.ResponseWriter, r *http.Request) {
+  e.write("caller-change.txt", "a separate commit made while Kogen was waiting\n")
+  e.run("git", "add", "--", "caller-change.txt")
+  e.run("git", "commit", "-q", "-m", "Caller change during Build")
+  f.calls("finish", map[string]any{"summary":"done"})(w,r)
+ })
+ cmd := exec.Command(bin, "build", "--project", e.root, "--slug", testSlug)
+ cmd.Env = isolatedEnv("HOME="+e.home, "KOGEN_PROVIDER_URL="+f.srv.URL, "KOGEN_AUTH_URL="+f.srv.URL)
+ var out, stderr bytes.Buffer; cmd.Stdout=&out; cmd.Stderr=&stderr
+ err:=cmd.Run(); code:=0; var exit *exec.ExitError
+ if errors.As(err,&exit) { code=exit.ExitCode() } else if err != nil { t.Fatal(err) }
+ data, err:=json.Marshal(map[string]any{"exit":code,"stdout":out.String(),"stderr":stderr.String(),"head_subject":e.gitOut("log","-1","--format=%s"),"candidate":e.read("app.txt")}); if err!=nil {t.Fatal(err)}
+ if err=os.WriteFile(os.Getenv("RELEASE_WITNESS"),data,0600); err!=nil {t.Fatal(err)}
+}

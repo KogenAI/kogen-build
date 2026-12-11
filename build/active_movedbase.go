@@ -12,6 +12,11 @@ func (b *Attempt) rebaseActive() error {
 		return err
 	}
 	if err := b.indexIntact(); err != nil {
+		if err.Error() == "the staged index changed" {
+			if moved := b.headIntact(); moved != nil {
+				return moved
+			}
+		}
 		return err
 	}
 	old, dest := b.Start, b.repo.Head()
