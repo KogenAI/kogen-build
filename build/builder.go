@@ -136,6 +136,13 @@ func (b *Attempt) drive(ctx context.Context, sess executor.Session, in executor.
 		}
 		b.noEdit.roundStart, b.noEdit.wrote = start, false
 		res, err := b.runRound(ctx, sess, in)
+		if f, ok := asFresh(err); ok {
+			if sess, err = b.freshSession(ctx, f.red, f.stronger); err != nil {
+				return err
+			}
+			in, newRound = executor.Input{}, true
+			continue
+		}
 		if err != nil {
 			if e, ok := sys.AsError(err); ok && e.Class == "executor" && e.Reason == executor.ReasonUsageLimit && b.ext != nil {
 				if saveErr := b.Save(Continuation{Stage: StageUsageLimit, Feedback: in.Feedback}); saveErr != nil {
@@ -158,6 +165,13 @@ func (b *Attempt) drive(ctx context.Context, sess executor.Session, in executor.
 			}
 		}
 		feedback, landed, err := b.roundEnd(ctx)
+		if f, ok := asFresh(err); ok {
+			if sess, err = b.freshSession(ctx, f.red, f.stronger); err != nil {
+				return err
+			}
+			in, newRound = executor.Input{}, true
+			continue
+		}
 		if err != nil || landed {
 			return err
 		}
@@ -466,14 +480,22 @@ func (b *Attempt) resumeStage(ctx context.Context) error {
 		defer sess.Close()
 		return b.drive(ctx, sess, executor.Input{Feedback: c.Feedback}, false)
 	case StageBuilder:
-		return b.drive(ctx, b.nativeSession(c.Input, nil, nil), executor.Input{}, false)
+		// A resumed Build never replays the old conversation: it starts a fresh one.
+		sess, err := b.resumeFresh(ctx, "")
+		if err != nil {
+			return err
+		}
+		return b.drive(ctx, sess, executor.Input{}, false)
 	case StageBuilderVerify:
-		sess := b.nativeSession(nil, c.Input, c.Finish)
 		feedback, landed, err := b.roundEnd(ctx)
 		if err != nil || landed {
 			return err
 		}
-		return b.drive(ctx, sess, executor.Input{Feedback: feedback}, true)
+		sess, err := b.resumeFresh(ctx, feedback)
+		if err != nil {
+			return err
+		}
+		return b.drive(ctx, sess, executor.Input{}, true)
 	default: // the routed steps: review_only, commit_failed and the review stages
 		return route.Resume(ctx, steps{b}, c.Stage)
 	}

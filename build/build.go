@@ -62,7 +62,9 @@ type Attempt struct {
 	// ext is the external build executor of a fresh Build (nil: the native builder).
 	ext *externalBuild
 	// noEdit is the evidence for rounds that leave the candidate unchanged (noprogress.go).
-	noEdit  noEditWatch
+	noEdit noEditWatch
+	// goal is the evidence of the goal loop (goal.go).
+	goal    goalState
 	unmoved unmovedWatch
 	// env is the previous builder pass's environment failures (envfailure.go).
 	env envMemory

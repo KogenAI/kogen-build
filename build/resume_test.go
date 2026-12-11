@@ -80,8 +80,15 @@ func TestAnInterruptedBuildResumesAndLandsOnceInTheSameConversation(t *testing.T
 	if len(all) != 3 {
 		t.Fatalf("%d requests", len(all))
 	}
-	if !reflect.DeepEqual(all[1]["input"], all[2]["input"]) {
-		t.Fatal("the resumed request is not the same conversation")
+	// A resumed Build never replays the old conversation: it opens a fresh one with the diff.
+	if reflect.DeepEqual(all[1]["input"], all[2]["input"]) {
+		t.Fatal("the resumed request replays the old conversation")
+	}
+	fresh, _ := json.Marshal(all[2]["input"])
+	for _, want := range []string{"Fresh conversation", "Diff so far", "Still red"} {
+		if !strings.Contains(string(fresh), want) {
+			t.Fatalf("the resumed request lacks %q: %s", want, fresh)
+		}
 	}
 	if e.gitOut("rev-list", "--count", start+"..HEAD") != "1" {
 		t.Fatal("not exactly one commit")

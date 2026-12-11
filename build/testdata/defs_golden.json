@@ -1,6 +1,6 @@
 {
   "finish": {
-    "description": "Say the implementation is complete. Kogen then runs the fixers and every check, and a reviewer reviews the code; failures come back to you.",
+    "description": "Ask Kogen to check the goal now. Kogen runs the Intent's acceptance scenarios after every turn and answers with everything still unmet; it, not this call, decides when you are done. When none is left, Kogen runs the fixers and every check and a reviewer reviews the code; failures come back to you.",
     "name": "finish",
     "parameters": {
       "additionalProperties": false,

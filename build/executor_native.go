@@ -22,13 +22,13 @@ import (
 // The builder's tools: the file and command tools plus the two terminal tools.
 var (
 	builderTools = []string{"shell", "read_file", "view_image", "write_file"}
-	builderDefs  = []string{"shell", "read_file", "view_image", "write_file", "finish", "report_blocker"}
+	builderDefs  = []string{"shell", "read_file", "view_image", "write_file", "finish", "report_blocker", "stuck"}
 )
 
 // builderDefinitions are the builder's tool definitions, the shell's with the executing tool's
 // own policy: the generic tools of builderTools, then finish and report_blocker.
 func builderDefinitions(tl *tools.Tools) []any {
-	return slices.Concat(core.ShellDefinitions(tl, builderTools), agent.AsAny(BuilderToolDefinitions(FinishTool, ReportBlockerTool)))
+	return slices.Concat(core.ShellDefinitions(tl, builderTools), agent.AsAny(BuilderToolDefinitions(FinishTool, ReportBlockerTool, StuckTool)))
 }
 
 // nativeExecutor is the default build executor (docs/executor-contract.md): Kogen's own
@@ -123,17 +123,19 @@ func (n *nativeSession) Round(ctx context.Context, in executor.Input) (executor.
 		ctx, cancel = context.WithDeadline(ctx, n.deadline)
 		defer cancel()
 	}
-	role := b.Config.Models["build"]
+	role := b.builderRole()
 	tl := &tools.Tools{Root: b.Root, Session: b.s, Repo: agent.Git(b.repo), Enabled: builderTools, Protected: b.Baseline, Excluded: b.Excluded, ShellAfter: b.deps.shellAfter}
 	rd := loop.Round{
 		Owner: "build", Role: providerRole(role), Instructions: BuilderInstructions(),
 		Definitions: builderDefinitions(tl),
 		Tools:       tl,
-		Terminal:    []string{FinishTool},
+		Terminal:    []string{FinishTool, StuckTool},
+		Honest:      []string{StuckTool},
 	}
 	var base []any // the round's input after replay, as the stage validation sees it
 	var usages []api.Usage
 	hooks := loop.Hooks{
+		Goal: b.goalTurn,
 		BeforeRequest: func(ctx context.Context, input []any) error {
 			if err := b.facts.update(b, "building", ""); err != nil {
 				return err
@@ -267,6 +269,9 @@ func (n *nativeSession) Round(ctx context.Context, in executor.Input) (executor.
 	res, err := loop.Run(ctx, rd, input, attemptRequester{b, role}, hooks)
 	if err != nil {
 		return executor.RoundResult{}, n.stop(ctx, err)
+	}
+	if res.Terminal != nil && res.Terminal.Name == StuckTool {
+		return executor.RoundResult{}, b.stopStuck(*res.Terminal)
 	}
 	n.input, n.finish = res.Input, nil
 	if res.Terminal != nil {

@@ -228,6 +228,14 @@ func (b *Attempt) noEditRound(stage string) (feedback string, check bool, err er
 	}
 	w.noEdits++
 	red := w.red
+	if b.goalActive() && red != nil && red.stage == stage && red.pass.Tree == tree && !hostFailedPass(red.pass) {
+		// The goal loop never stops on a count of rounds without edits: an unchanged tree and
+		// red list climb the ladder (goal.go) instead.
+		first := firstFailure(red.pass)
+		msg, err := b.goalRung(b.goal.ladder("checks\x00"+tree+"\x00"+strings.Join(red.pass.Failing, "\x00")),
+			red.pass.Failing, "Verification pass "+itoa(red.pass.N)+" is still red on this tree; nothing changed since.\n"+b.PassFeedback(red.pass, "finish")+"\nNext open item: "+first)
+		return msg, false, err
+	}
 	if red == nil || red.stage != stage || red.pass.Tree != tree {
 		b.s.Progress("kogen: round " + itoa(b.Round) + " made no edits")
 		return "", true, nil

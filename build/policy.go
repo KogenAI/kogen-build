@@ -19,6 +19,7 @@ var promptFiles embed.FS
 const (
 	FinishTool        = "finish"
 	ReportBlockerTool = "report_blocker"
+	StuckTool         = "stuck" // see goal.go
 )
 
 // SubmissionSchema is the JSON Schema of an external builder's structured final result, which
@@ -61,8 +62,12 @@ func builderDefinition(name string) map[string]any {
 			map[string]any{"paths": policyStringList(), "reason": policyString(), "evidence": policyString()}, "paths", "reason", "evidence")
 	case FinishTool:
 		return toolFunction(name,
-			"Say the implementation is complete. Kogen then runs the fixers and every check, and a reviewer reviews the code; failures come back to you.",
+			"Ask Kogen to check the goal now. Kogen runs the Intent's acceptance scenarios after every turn and answers with everything still unmet; it, not this call, decides when you are done. When none is left, Kogen runs the fixers and every check and a reviewer reviews the code; failures come back to you.",
 			map[string]any{"summary": policyString()}, "summary")
+	case StuckTool:
+		return toolFunction(name,
+			"Honest exit when you cannot make the goal pass: give one sentence saying why and the files or scenarios it concerns. It does not fail the item; the item returns to Shape with your reason and the diff so far. Use it for a real contradiction or a missing fact, not because the work is large.",
+			map[string]any{"reason": policyString(), "concerns": policyStringList()}, "reason", "concerns")
 	}
 	panic(fmt.Sprintf("build: unknown tool %q", name))
 }
