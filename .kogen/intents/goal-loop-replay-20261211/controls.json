@@ -1,0 +1,1 @@
+{"deferred":"The correct implementation is a new Go package with five-case construction, git-based counting, outcome parsing, payload building and Studio CLI recording plus its command and unit tests; writing it honestly here would duplicate the Build's whole work, so the Build writes it and the acceptance scenarios exercise it through the built command."}
