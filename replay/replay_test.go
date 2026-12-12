@@ -147,7 +147,7 @@ func TestExecuteMissingBuildAndTemporaryDirectory(t *testing.T) {
 		}
 		t.Setenv("REPLAY_LAB_LOG", log)
 		t.Setenv("REPLAY_LAB_FAIL", failAt)
-		script := "#!/bin/sh\necho call >> \"$REPLAY_LAB_LOG\"\nn=$(wc -l < \"$REPLAY_LAB_LOG\")\nif [ \"$n\" = \"$REPLAY_LAB_FAIL\" ]; then echo rejected >&2; exit 1; fi\n"
+		script := "#!/bin/sh\necho call >> \"$REPLAY_LAB_LOG\"\nn=$(wc -l < \"$REPLAY_LAB_LOG\" | tr -d ' ')\nif [ \"$n\" = \"$REPLAY_LAB_FAIL\" ]; then echo rejected >&2; exit 1; fi\n"
 		if err := os.WriteFile(lab, []byte(script), 0755); err != nil {
 			t.Fatal(err)
 		}
